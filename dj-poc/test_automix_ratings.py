@@ -108,5 +108,46 @@ class NextVariantTests(unittest.TestCase):
         self.assertIsNone(ar.next_variant(self.log))
 
 
+class ListeningScoreTests(unittest.TestCase):
+    """The local listening scorer is advisory: it may break a tie between renders Pete scored the same, and its
+    agreement with his ratings is measured, but it never outranks a rating."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.log = Path(self.dir.name) / "ratings.jsonl"
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def add(self, hall, score, ce):
+        spec = copy(BASE); spec["mix"]["hall_db"] = hall
+        ar.record_run(self.log, spec, passed=True, listen={"PQ": 7.0, "PC": 6.0, "CE": ce, "CU": 6.5})
+        if score is not None:
+            ar.rate(self.log, ar.spec_id(spec), score, "")
+        return ar.spec_id(spec)
+
+    def test_listen_scores_are_kept_in_history(self):
+        rid = self.add(-11.0, 3, 6.4)
+        self.assertEqual(ar.history(self.log)[rid]["listen"]["CE"], 6.4)
+
+    def test_equal_ratings_are_split_by_the_listening_score(self):
+        self.add(-11.0, 4, 6.0)
+        liked_more_by_scorer = self.add(-8.0, 4, 6.9)
+        self.add(-14.0, 4, 6.2)                       # rendered last, but scored lower by the scorer
+        _, change = ar.next_variant(self.log)
+        self.assertEqual(change["base"], liked_more_by_scorer)
+
+    def test_a_higher_rating_always_beats_a_higher_listening_score(self):
+        petes_pick = self.add(-11.0, 5, 5.0)
+        self.add(-8.0, 4, 9.5)
+        _, change = ar.next_variant(self.log)
+        self.assertEqual(change["base"], petes_pick)
+
+    def test_rated_pairs_are_every_two_renders_pete_scored_differently(self):
+        a = self.add(-11.0, 2, 6.0); b = self.add(-8.0, 4, 6.5); c = self.add(-14.0, 4, 6.1)
+        self.add(-5.0, None, 7.0)                     # unrated: not part of any pair
+        self.assertEqual(sorted(ar.rated_pairs(self.log)), sorted([(b, a), (c, a)]))   # (preferred, rejected)
+
+
 if __name__ == "__main__":
     unittest.main()

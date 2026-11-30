@@ -43,6 +43,35 @@ It never repeats a spec that was already rendered. Notes are printed for a perso
 
 Limits live in `DEFAULT_GATES` in `automix_scorecard.py`; a spec can override them under `gates`. `beat_outliers` and `odd_bar_runs` are there for checking a beat tracker's output before writing a spec.
 
+## Listening scorer (advisory)
+
+`render` also runs Meta's Audiobox Aesthetics model on the finished mix (`automix_listen.py`). It runs on this PC and uploads nothing. It gives four 1–10 scores: production quality (PQ), production complexity (PC), content enjoyment (CE) and content usefulness (CU). They are saved in the run folder as `listen.json` (with a score per 30 seconds) and in the ratings log.
+
+The scores never pass or fail a render. They do two things:
+
+- `next` uses CE to choose between renders you rated the same. A higher rating from you always wins.
+- `calibrate` reports how often each score prefers the render you rated higher:
+
+~~~powershell
+& $py automix.py calibrate C:\path\to\out_dir
+& $py automix.py listen    C:\path\to\out_dir <id>     # score a run rendered with --no-listen
+~~~
+
+First calibration, 2026-11-29 (`DJ-Blend-PoC\Listening-Calibration\calibrate.py`), on renders judged by ear before automix existed:
+
+| Render | PQ | CE | Verdict by ear |
+| --- | --- | --- | --- |
+| Al Green × xx v1 | 6.41 | 5.56 | rejected: "two separate recordings" |
+| Al Green × xx v2 | 6.96 | 6.56 | "sits together" |
+| Soul-house v3 | 7.66 | 6.81 | "drums sound cheap" |
+| Saudade v4 | 6.71 | 6.39 | none yet |
+| Trio (automix) | 6.84 | 6.45 | none yet |
+| Four released records | 7.46–8.04 | 6.78–7.84 | — |
+
+What that shows: the scorer agreed on the one clear ordering (v2 over v1, most clearly on CE) and puts released records above these renders. It also gave its highest score to v3, the render whose synthesized drums were called cheap, so it does not hear that problem and seems to favour loud, dense mixes. One agreeing pair is not evidence of much. Trust it only as far as `calibrate` says once more renders are rated.
+
+Install: `uv pip install --python "$env:LOCALAPPDATA\dj-mix\venv\Scripts\python.exe" audiobox-aesthetics`. It added 18 packages and changed none of the existing ones. Without it, `render` skips the scorer.
+
 ## Spec
 
 `Trio-Holocene-RioGrande-M83-01\make_spec.py` (in the DJ-Blend-PoC videos folder) writes a full working spec and is the example to copy. The main parts:

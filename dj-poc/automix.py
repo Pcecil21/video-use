@@ -10,8 +10,10 @@ effects are added from a sample kit, and the mix settings. `render(spec)`:
      <out_dir>/ratings.jsonl so it can be rated and used as the base for the next variant.
 
 Command line:
-  python automix.py render  <spec.json>
+  python automix.py render  <spec.json> [--no-listen]
   python automix.py score   <run folder>
+  python automix.py listen  <out_dir> <run id>
+  python automix.py calibrate <out_dir>
   python automix.py rate    <out_dir> <run id> <1-5> ["note"]
   python automix.py next    <out_dir> [--write <new spec.json>]
   python automix.py history <out_dir>
@@ -239,8 +241,8 @@ def _loop_to(x, n, xf=1.5):
 
 
 # ------------------------------------------------------------------ the render
-def render(spec, spec_path=None):
-    """Render a spec. Returns (run folder, scorecard)."""
+def render(spec, spec_path=None, listen=False):
+    """Render a spec. Returns (run folder, scorecard). listen=True also runs the local listening scorer."""
     out_dir = Path(spec["out_dir"]); work = out_dir / "work"
     run_id = ratings.spec_id(spec)
     run_dir = out_dir / "runs" / run_id
@@ -448,8 +450,23 @@ def render(spec, spec_path=None):
     (run_dir / "render_info.json").write_text(json.dumps({"id": run_id, "beat_s": beat, "bar_s": bar, "placed": placed,
                                                           "sections": sections, "preflight": preflight, "gain_db": round(float(gain), 2)}, indent=1))
     card = scorecard.score_run(run_dir)
-    ratings.record_run(out_dir / "ratings.jsonl", spec, card["passed"], change=spec.get("notes"))
+    heard = _listen(run_dir) if listen else None
+    ratings.record_run(out_dir / "ratings.jsonl", spec, card["passed"], change=spec.get("notes"), listen=heard)
     return run_dir, card
+
+
+def _listen(run_dir):
+    """Local listening scores for a run (advisory only), or None when the scorer is not installed."""
+    try:
+        import automix_listen
+    except ImportError:
+        return None
+    try:
+        r = automix_listen.score_run(run_dir)
+    except ImportError:
+        print("listening scorer not installed (audiobox-aesthetics); skipped")
+        return None
+    return {k: round(r[k], 2) for k in automix_listen.AXES}
 
 
 # ------------------------------------------------------------------ command line
@@ -457,9 +474,29 @@ def main(argv):
     cmd = argv[0] if argv else ""
     if cmd == "render":
         spec = json.loads(Path(argv[1]).read_text())
-        run_dir, card = render(spec, argv[1])
+        run_dir, card = render(spec, argv[1], listen="--no-listen" not in argv)
         print(scorecard.format_card(card)); print("run:", run_dir, "\nid:", run_dir.name)
+        heard = ratings.history(Path(spec["out_dir"]) / "ratings.jsonl")[run_dir.name]["listen"]
+        if heard:
+            print("listening scorer (advisory, 1-10):", heard)
         return 0 if card["passed"] else 1
+    if cmd == "listen":                              # score a run that was rendered without the scorer
+        out_dir, run_id = Path(argv[1]), argv[2]
+        log = out_dir / "ratings.jsonl"; h = ratings.history(log)[run_id]
+        heard = _listen(out_dir / "runs" / run_id)
+        ratings.record_run(log, h["spec"], h["passed"], change=h["change"], listen=heard)
+        print(run_id, "listening scorer (advisory, 1-10):", heard)
+        return 0
+    if cmd == "calibrate":                           # how often does the scorer prefer what Pete preferred?
+        import automix_listen
+        log = Path(argv[1]) / "ratings.jsonl"; h = ratings.history(log)
+        pairs = [(a, b) for a, b in ratings.rated_pairs(log) if h[a]["listen"] and h[b]["listen"]]
+        if not pairs:
+            print("no pairs yet: needs two renders with different ratings, both scored by the listening scorer")
+            return 1
+        for axis, r in automix_listen.agreement({k: v["listen"] for k, v in h.items() if v["listen"]}, pairs).items():
+            print(f"{axis}: agrees with your ratings on {r['agree']} of {r['of']} pairs" + (f"; disagrees on {r['misses']}" if r["misses"] else ""))
+        return 0
     if cmd == "score":
         card = scorecard.score_run(argv[1]); print(scorecard.format_card(card))
         return 0 if card["passed"] else 1
@@ -469,7 +506,7 @@ def main(argv):
         return 0
     if cmd == "history":
         for k, v in sorted(ratings.history(Path(argv[1]) / "ratings.jsonl").items(), key=lambda kv: kv[1]["order"]):
-            print(k, "passed" if v["passed"] else "FAILED", "score", v["score"], "|", "; ".join(v["notes"]))
+            print(k, "passed" if v["passed"] else "FAILED", "score", v["score"], "| scorer", v["listen"], "|", "; ".join(v["notes"]))
         return 0
     if cmd == "next":
         out = ratings.next_variant(Path(argv[1]) / "ratings.jsonl")

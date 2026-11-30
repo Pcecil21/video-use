@@ -20,6 +20,7 @@ from pathlib import Path
 # keys that do not change how a render sounds, so they are not part of its identity
 _NOT_SETTINGS = ("name", "out_dir", "notes")
 STEPS = 4            # a tunable's range is walked in this many steps
+TIE_BREAK_AXIS = "CE"   # listening-scorer axis used only to split renders Pete scored equally
 
 
 def spec_id(spec):
@@ -43,9 +44,9 @@ def _entries(log):
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def record_run(log, spec, passed, change=None):
-    """Note that a spec was rendered, and whether its scorecard passed."""
-    _append(log, {"type": "run", "id": spec_id(spec), "spec": spec, "passed": bool(passed), "change": change})
+def record_run(log, spec, passed, change=None, listen=None):
+    """Note that a spec was rendered, whether its scorecard passed, and the local listening scores if any."""
+    _append(log, {"type": "run", "id": spec_id(spec), "spec": spec, "passed": bool(passed), "change": change, "listen": listen})
     return spec_id(spec)
 
 
@@ -56,6 +57,7 @@ def history(log):
         if e["type"] == "run":
             prev = out.get(e["id"], {})
             out[e["id"]] = {"spec": e["spec"], "passed": e["passed"], "change": e.get("change"),
+                            "listen": e.get("listen") or prev.get("listen"),
                             "score": prev.get("score"), "notes": prev.get("notes", []), "order": len(out) if not prev else prev["order"]}
         elif e["type"] == "rating" and e["id"] in out:
             out[e["id"]]["score"] = e["score"]
@@ -100,10 +102,14 @@ def next_variant(log):
     Returns (spec, change) where change names the base render, the one parameter changed, and why.
     """
     h = history(log)
-    rated = [(v["score"], v["order"], k) for k, v in h.items() if v["passed"] and v["score"] is not None]
+    # Pete's score decides. Between renders he scored the same, the local listening scorer's "content
+    # enjoyment" breaks the tie (the axis that separated the one pair he had judged when it was calibrated),
+    # then the most recent render.
+    rated = [(v["score"], (v.get("listen") or {}).get(TIE_BREAK_AXIS, 0.0), v["order"], k)
+             for k, v in h.items() if v["passed"] and v["score"] is not None]
     if not rated:
         return None
-    _, _, base_id = max(rated)
+    base_id = max(rated)[-1]
     base = h[base_id]["spec"]
     tunables = base.get("tunables", {})
 
@@ -144,6 +150,13 @@ def next_variant(log):
             if out:
                 return out
     return None
+
+
+def rated_pairs(log):
+    """Every two renders Pete scored differently, as (preferred id, rejected id). This is the evidence a
+    listening scorer is checked against: see automix_listen.agreement."""
+    scored = [(k, v["score"]) for k, v in history(log).items() if v["score"] is not None]
+    return [(a, b) for a, sa in scored for b, sb in scored if sa > sb]
 
 
 def open_notes(log):
