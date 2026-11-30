@@ -1,0 +1,490 @@
+"""automix: one settings-driven mashup renderer, scored and logged on every run.
+
+A spec (JSON) names the sources, where their bars go, which vocal phrases go on which bars, what percussion and
+effects are added from a sample kit, and the mix settings. `render(spec)`:
+
+  1. prepares each source once (decode, time-stretch to the spec's tempo, pitch-shift) and caches it;
+  2. builds four lanes (vocals, drums, music, bass) on the spec's bar grid;
+  3. masters to the target loudness with a true-peak limiter;
+  4. writes everything to <out_dir>/runs/<spec id>/, runs the scorecard, and records the run in
+     <out_dir>/ratings.jsonl so it can be rated and used as the base for the next variant.
+
+Command line:
+  python automix.py render  <spec.json>
+  python automix.py score   <run folder>
+  python automix.py rate    <out_dir> <run id> <1-5> ["note"]
+  python automix.py next    <out_dir> [--write <new spec.json>]
+  python automix.py history <out_dir>
+
+The renderer grew out of four hand-written scripts (2026-11-29). Timing rules it keeps from them: sources are
+placed by their own measured bar grid, never by a beat tracker's raw beat list; Rubber Band always gets an
+explicit ratio; vocals are stretched once from the original stem.
+"""
+import hashlib
+import json
+import subprocess
+import sys
+import warnings
+from pathlib import Path
+
+import numpy as np
+
+warnings.filterwarnings("ignore")
+import librosa  # noqa: E402
+import soundfile as sf  # noqa: E402
+from scipy import signal  # noqa: E402
+
+import automix_ratings as ratings  # noqa: E402
+import automix_scorecard as scorecard  # noqa: E402
+
+SR = 48000
+RB = Path.home() / "AppData/Local/dj-mix/tools/rubberband-4.0.0/rubberband-4.0.0-gpl-executable-windows/rubberband-r3.exe"
+LANES = ("vocals", "drums", "music", "bass")
+MIX_DEFAULTS = {
+    "vocal_over_bed_db": 2.0,     # vocal level relative to the backing's 150 Hz-8 kHz level under it
+    "ride": 0.75,                 # how much of the backing's level changes the vocal follows (0-1)
+    "hall_db": -11.0,             # vocal hall level relative to the dry vocal
+    "hall_bus_db": -5.0,          # shared hall for percussion, ambience and throws
+    "hall_rt_s": 3.8,             # hall decay (lows); highs decay in half the time
+    "delay_db": -7.0,             # echo level
+    "delay_beats": 0.75,          # dotted eighth
+    "delay_feedback": 0.58,
+    "glue_ratio": 1.6,            # bus compression ratio
+    "clip_knee": 0.80,            # soft clip starts at this fraction of the loudest peaks
+    "bed_hall_send": {},          # per-source send into the shared hall, e.g. {"rio": 0.1}
+}
+VOCAL_DEFAULTS = {"pad_before_s": 0.18, "pad_after_s": 0.45, "highpass_hz": 140, "comp_ratio": 2.5, "air_db": 2.0, "expander_db": 14.0}
+
+
+def run(cmd):
+    subprocess.run([str(c) for c in cmd], check=True)
+
+
+def ff(args):
+    run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"] + args)
+
+
+# ------------------------------------------------------------------ DSP helpers
+def butter(kind, f, order=2):
+    return signal.butter(order, f, btype=kind, fs=SR, output="sos")
+
+
+def biquad(kind, f, q=0.707, gain_db=0.0):
+    """RBJ cookbook peak / high-shelf as one SOS row."""
+    a = 10 ** (gain_db / 40); w = 2 * np.pi * f / SR; al = np.sin(w) / (2 * q); c = np.cos(w)
+    if kind == "peak":
+        b0, b1, b2, a0, a1, a2 = 1 + al * a, -2 * c, 1 - al * a, 1 + al / a, -2 * c, 1 - al / a
+    else:
+        s = 2 * np.sqrt(a) * al
+        b0, b1, b2 = a * ((a + 1) + (a - 1) * c + s), -2 * a * ((a - 1) + (a + 1) * c), a * ((a + 1) + (a - 1) * c - s)
+        a0, a1, a2 = (a + 1) - (a - 1) * c + s, 2 * ((a - 1) - (a + 1) * c), (a + 1) - (a - 1) * c - s
+    return np.array([[b0 / a0, b1 / a0, b2 / a0, 1.0, a1 / a0, a2 / a0]])
+
+
+BLK = 48        # 1 ms control rate
+
+
+def env_db(x, attack_ms, release_ms):
+    """Level envelope in dB (1 ms steps, attack/release smoothing), returned per sample."""
+    mono = x if x.ndim == 1 else x.mean(1)
+    n = max(len(mono) // BLK, 1)
+    p = (mono[: n * BLK].reshape(n, -1) ** 2).mean(1)
+    a, r = np.exp(-1 / attack_ms), np.exp(-1 / release_ms)
+    e = np.empty(n); s = 0.0
+    for i in range(n):
+        c = a if p[i] > s else r
+        s = c * s + (1 - c) * p[i]; e[i] = s
+    return np.interp(np.arange(len(mono)), np.arange(n) * BLK + BLK / 2, 10 * np.log10(e + 1e-12))
+
+
+def db2lin(d):
+    return 10 ** (np.asarray(d) / 20)
+
+
+def rms_db(x):
+    return 10 * np.log10(np.mean(np.square(x)) + 1e-12) if len(x) else -120.0
+
+
+def add(buf, clip, pos, gain=1.0):
+    """Mix clip into buf at sample pos; mono clips go to both channels of a stereo buffer."""
+    if pos < 0:
+        clip = clip[-pos:]; pos = 0
+    n = min(len(clip), len(buf) - pos)
+    if n <= 0:
+        return
+    c = clip[:n]
+    if buf.ndim == 2 and c.ndim == 1:
+        c = c[:, None]
+    elif buf.ndim == 1 and c.ndim == 2:
+        c = c.mean(1)
+    buf[pos:pos + n] += gain * c
+
+
+def edges(x, fade_in=0.006, fade_out=None):
+    fade_out = fade_in if fade_out is None else fade_out
+    y = x.copy()
+    for f, tail in ((int(fade_in * SR), False), (int(fade_out * SR), True)):
+        f = min(f, len(y))
+        if f < 2:
+            continue
+        r = np.linspace(0, 1, f) if y.ndim == 1 else np.linspace(0, 1, f)[:, None]
+        if tail:
+            y[-f:] *= r[::-1]
+        else:
+            y[:f] *= r
+    return y
+
+
+def soft_clip(x, knee, ceil):
+    a = np.abs(x)
+    return np.where(a <= knee, x, np.sign(x) * (knee + (ceil - knee) * np.tanh((a - knee) / (ceil - knee))))
+
+
+# ------------------------------------------------------------------ sources
+def _cache_key(*parts):
+    return hashlib.sha1(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:12]
+
+
+def prepare_source(name, src, beat, work):
+    """Decode one source to 48 kHz, stretch it to the spec tempo and pitch-shift it. Cached by its settings.
+
+    Returns (audio, ratio, excerpt_start). A source with `beat_s` is stretched so its beat matches the spec's;
+    without it, `time_ratio` (default 1) is used.
+    """
+    path = Path(src["file"])
+    ratio = beat / src["beat_s"] if "beat_s" in src else float(src.get("time_ratio", 1.0))
+    pitch = float(src.get("pitch_st", 0.0))
+    t0, t1 = src.get("excerpt", [0.0, None])
+    key = _cache_key(str(path), path.stat().st_size, path.stat().st_mtime_ns, ratio, pitch, t0, t1, src.get("mono", False), src.get("gain_db", 0.0))
+    out = work / f"{name}_{key}.wav"
+    if not out.exists():
+        work.mkdir(parents=True, exist_ok=True)
+        dec = work / f"_{name}_dec.wav"
+        args = (["-ss", t0] if t0 else []) + (["-t", t1 - t0] if t1 else []) + ["-i", path, "-af", f"volume={src.get('gain_db', 0.0)}dB",
+                "-ac", 1 if src.get("mono") else 2, "-ar", SR, "-c:a", "pcm_f32le", dec]
+        ff(args)
+        if abs(ratio - 1) < 1e-6 and pitch == 0:
+            dec.replace(out)
+        else:
+            run([RB, "-q", "-t", f"{ratio:.8f}", "-p", pitch, dec, out])       # ratio is always explicit
+            dec.unlink()
+    audio = sf.read(out, dtype="float64", always_2d=True)[0]
+    return (audio[:, 0] if src.get("mono") else audio), ratio, float(t0 or 0.0)
+
+
+class Source:
+    def __init__(self, name, src, beat, bpb, work):
+        self.name, self.cfg, self.bpb = name, src, bpb
+        self.audio, self.ratio, self.t0 = prepare_source(name, src, beat, work)
+
+    def at(self, t):
+        """Sample index, in the prepared audio, of time t (seconds) in the original file."""
+        return int(round((t - self.t0) * self.ratio * SR))
+
+    def bar(self, k):
+        """Sample index of the source's own bar k (bars may be fractional)."""
+        c = self.cfg
+        return self.at(c.get("offset_s", 0.0) + c["beat_s"] * (c.get("downbeat_index", 0) + self.bpb * k))
+
+
+# ------------------------------------------------------------------ sample kit
+def _fundamental(x, sr, lo, hi, t0=0.0, t1=0.5):
+    seg = x[int(t0 * sr): int(t1 * sr)].mean(1)
+    S = np.abs(np.fft.rfft(seg * np.hanning(len(seg)), n=1 << 18)); fr = np.fft.rfftfreq(1 << 18, 1 / sr)
+    m = (fr >= lo) & (fr <= hi)
+    return float(fr[m][np.argmax(S[m])])
+
+
+class Kit:
+    """Named one-shot samples (each with one or more takes), loaded on first use at 48 kHz, peak-normalised.
+    `tune_hz` re-pitches a sample by resampling, like a sampler key, so its fundamental lands on that note."""
+
+    def __init__(self, kit):
+        self.dir = Path(kit["samples_dir"]); self.defs = kit["samples"]; self._cache = {}
+
+    def takes(self, name):
+        if name not in self._cache:
+            d = self.defs[name]
+            self._cache[name] = [self._load(f, d) for f in d["files"]]
+        return self._cache[name]
+
+    def _load(self, rel, d):
+        x, sr = sf.read(self.dir / rel, always_2d=True, dtype="float64")
+        ratio = d["tune_hz"] / _fundamental(x, sr, *d["f_range"], *d.get("f_win", (0.0, 0.5))) if d.get("tune_hz") else 1.0
+        y = librosa.resample(x.T, orig_sr=sr * ratio, target_sr=SR).T
+        pk = np.abs(y).max()
+        if d.get("trim", True):                     # start 1 ms before the sound reaches 3% of its peak
+            on = int(np.argmax(np.abs(y).max(1) > 0.03 * pk)); y = y[max(on - SR // 1000, 0):]
+        tail = d.get("tail")
+        y = edges(y[: int(tail * SR)], 0.0005, min(0.05, tail / 3)) if tail else edges(y, 0.0005, 0.02)
+        return y / pk
+
+
+def _swell_peak(x):
+    w = int(0.05 * SR)
+    return int(np.argmax(np.convolve(np.abs(x).mean(1), np.ones(w) / w, mode="same")))
+
+
+def _loop_to(x, n, xf=1.5):
+    """Sustain a sample for n samples by cross-fade looping its steady middle."""
+    a, b = int(2.0 * SR), len(x) - int(2.0 * SR); core = x[a:b]; f = int(xf * SR)
+    out = np.zeros((n + len(core), 2)); pos = 0; first = True; r = np.linspace(0, 1, f)[:, None]
+    while pos < n:
+        seg = core.copy()
+        if not first:
+            seg[:f] *= r
+        seg[-f:] *= r[::-1]
+        out[pos:pos + len(seg)] += seg; pos += len(seg) - f; first = False
+    return out[:n]
+
+
+# ------------------------------------------------------------------ the render
+def render(spec, spec_path=None):
+    """Render a spec. Returns (run folder, scorecard)."""
+    out_dir = Path(spec["out_dir"]); work = out_dir / "work"
+    run_id = ratings.spec_id(spec)
+    run_dir = out_dir / "runs" / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    beat = 60.0 / spec["bpm"]; bpb = spec.get("beats_per_bar", 4); bar = bpb * beat
+    n_bars = spec["bars"]
+    N = int(round((n_bars * bar + spec.get("tail_s", 6.0)) * SR))
+    rng = np.random.default_rng(spec.get("seed", 5))
+    mix_cfg = {**MIX_DEFAULTS, **spec.get("mix", {})}
+
+    def dst(b, bt=0.0):
+        return int(round((b * bar + bt * beat) * SR))
+
+    sources = {k: Source(k, v, beat, bpb, work) for k, v in spec["sources"].items()}
+
+    # --- level groups: several stems of one song are scaled together so their balance is kept
+    for lv in spec.get("levels", []):
+        group = [sources[s] for s in lv["sources"]]
+        a, b = group[0].bar(lv["ref_bars"][0]), group[0].bar(lv["ref_bars"][1])
+        total = sum((g.audio[a:b] if g.audio.ndim == 2 else np.stack([g.audio[a:b]] * 2, 1)) for g in group)
+        k = db2lin(lv["rms_db"] - rms_db(total))
+        for g in group:
+            g.audio = g.audio * k
+
+    # --- beds
+    lanes = {name: np.zeros((N, 2)) for name in LANES}
+    bed_by_source = {}
+    for bed in spec.get("beds", []):
+        L = int(round(bed["bars"] * bar * SR))
+        g = bed.get("gain_db", 0.0)
+        gain = db2lin(np.linspace(g[0], g[1], L)) if isinstance(g, list) else np.full(L, db2lin(g))
+        if bed.get("fade_in_bars"):
+            f = int(bed["fade_in_bars"] * bar * SR); gain[:f] *= np.linspace(0, 1, f) ** 1.5
+        if bed.get("fade_out_bars"):
+            f = int(bed["fade_out_bars"] * bar * SR); gain[-f:] *= np.linspace(1, 0, f)
+        if bed.get("stop_last_beats"):              # silence before a drop, so the drop lands
+            cut = L - int(bed["stop_last_beats"] * beat * SR); f = int(0.03 * SR)
+            gain[cut - f:cut] *= np.linspace(1, 0, f); gain[cut:] = 0.0
+        # The cut starts 10 ms BEFORE the bar line and fades in inside that lead-in, so a kick sitting exactly
+        # on the downbeat keeps its attack (a fade starting on the bar line swallowed it).
+        pre = int(0.010 * SR)
+        gain = np.concatenate([np.full(pre, gain[0]), gain])
+        for s in ([bed["source"]] if "source" in bed else bed["sources"]):
+            src = sources[s]; a = src.bar(bed["from_bar"]) - pre; seg = src.audio[max(a, 0):a + L + pre]
+            if a < 0:
+                seg = np.concatenate([np.zeros((-a,) + seg.shape[1:]), seg])
+            if len(seg) < L + pre:
+                seg = np.concatenate([seg, np.zeros((L + pre - len(seg),) + seg.shape[1:])])
+            seg = edges(seg, 0.008) * (gain if seg.ndim == 1 else gain[:, None])
+            add(lanes[bed["lane"]], seg, dst(bed["at_bar"]) - pre)
+            add(bed_by_source.setdefault(s, np.zeros((N, 2))), seg, dst(bed["at_bar"]) - pre)
+
+    # --- vocal: chain on the whole stem, then one clip per slot
+    vcfg = {**VOCAL_DEFAULTS, **spec["vocal"]}
+    vsrc = sources[vcfg["source"]]
+    voc = vsrc.audio if vsrc.audio.ndim == 1 else vsrc.audio.mean(1)
+    e = env_db(voc, 3, 200)
+    act_thr = np.percentile(e[e > -70], 95) - 30
+    voc = voc * db2lin(np.where(e < act_thr, np.clip(e - act_thr, -vcfg["expander_db"], 0), 0.0))       # bleed down between phrases
+    for sos in (butter("highpass", vcfg["highpass_hz"]), biquad("peak", 300, 1.0, -2.0), biquad("peak", 3000, 1.0, 1.5),
+                biquad("hishelf", 10000, 0.7, vcfg["air_db"])):
+        voc = signal.sosfilt(sos, voc)
+    ess = signal.sosfiltfilt(butter("bandpass", [5500, 9500]), voc)
+    voc = voc - ess * (1 - db2lin(-0.6 * np.clip(env_db(ess, 1, 60) - env_db(voc, 1, 60) + 8.0, 0, 12)))   # de-ess
+    e = env_db(voc, 8, 140)
+    voc = voc * db2lin(-np.clip(e - np.percentile(e[e > act_thr], 50), 0, None) * (1 - 1 / vcfg["comp_ratio"]))
+    lead = np.zeros(N); placed = []
+    for slot in vcfg["slots"]:
+        a = vsrc.at(slot["start"] - vcfg["pad_before_s"]); b = vsrc.at(slot["end"] + vcfg["pad_after_s"])
+        clip = edges(voc[max(a, 0):b], 0.05, 0.25)
+        # offset_beats: where the phrase's first sound sits relative to the bar's downbeat (negative = pickup)
+        pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(vcfg["pad_before_s"] * vsrc.ratio * SR)
+        add(lead, clip, pos)
+        placed.append({"bar": slot["at_bar"], "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
+
+    # --- percussion, effects, ambience from the kit
+    perc = np.zeros((N, 2)); perc_rev = np.zeros((N, 2)); amb = np.zeros((N, 2)); fx = {name: np.zeros((N, 2)) for name in LANES}
+    kit = None
+    if spec.get("kit"):
+        kit_cfg = spec["kit"] if isinstance(spec["kit"], dict) else json.loads(Path(spec["kit"]).read_text())
+        kit = Kit(kit_cfg)
+    jit = lambda ms: int(rng.normal(0, ms / 1000 / 2) * SR) if ms else 0
+    for p in spec.get("percussion", []):
+        takes = kit.takes(p["sample"])
+        if p.get("kind") == "roll":                 # a sustained roll that swells, e.g. a shaker into a drop
+            n = dst(p["at_bar"] + p["bars"]) - dst(p["at_bar"])
+            roll = np.concatenate([takes[0]] * (n // len(takes[0]) + 1))[:n] * (np.linspace(0.1, 1, n) ** 1.6)[:, None]
+            add(perc, edges(roll, 0.05, 0.01), dst(p["at_bar"]), p["gain"])
+            continue
+        for a, b in p["bars"]:
+            for bar_i in range(a, b):
+                if "bar_mod" in p and bar_i % p["bar_mod"][0] != p["bar_mod"][1]:
+                    continue
+                for bt, vel in p["beats"]:
+                    t = takes[int(rng.integers(len(takes)))]
+                    v = vel * (1 + p.get("vel_random", 0.0) * (rng.random() - 0.5))
+                    add(perc, t, dst(bar_i, bt) + jit(p.get("jitter_ms", 0)), p["gain"] * v)
+                    if p.get("hall"):
+                        add(perc_rev, t, dst(bar_i, bt), p["hall"] * vel)
+    for ev in spec.get("events", []):
+        t = kit.takes(ev["sample"])[0]
+        pos = dst(ev["bar"], ev.get("beat", 0.0))
+        if ev.get("align") == "peak":               # a crescendo: its loudest moment goes on the bar line
+            pk = _swell_peak(t); t = t[: pk + int(0.02 * SR)]; pos -= pk
+        add(fx[ev.get("lane", "music")], t, pos, ev["gain"])
+    for am in spec.get("ambience", []):
+        t = kit.takes(am["sample"])[0]
+        if am.get("loop", True):
+            t = t * db2lin(am["rms_db"] - rms_db(t))
+            for a, b in am["bars"]:
+                n = min(dst(b), N) - dst(a)
+                add(amb, edges(_loop_to(t, n), am.get("fade_s", 3.0), am.get("fade_s", 3.0)), dst(a))
+        else:
+            for a in am["at_bars"]:
+                add(amb, t, dst(a), am["gain"])
+
+    # --- vocal level: follow the backing so the vocal is intimate in quiet sections and on top in loud ones
+    backing = lanes["drums"] + lanes["music"] + lanes["bass"]
+    mid_back = signal.sosfilt(butter("bandpass", [150, 8000]), backing.mean(1))
+    w = int(2 * bar * SR)
+    back_env = 10 * np.log10(signal.fftconvolve(mid_back ** 2, np.ones(w) / w, mode="same").clip(1e-12))
+    lead_e = env_db(lead, 5, 200)
+    active = lead_e > lead_e.max() - 30
+    ref_bars = mix_cfg.get("ride_ref_bars")
+    ref = np.median(back_env[dst(ref_bars[0]):dst(ref_bars[1])]) if ref_bars else np.median(back_env[active])
+    ref = max(ref, -60.0)
+    lead = lead * db2lin((ref + mix_cfg["vocal_over_bed_db"] - rms_db(lead[active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
+
+    # --- space: one long dark hall + beat-synced echo with throws on phrase ends
+    rt = mix_cfg["hall_rt_s"]; ir_len = int((rt + 0.7) * SR); ti = np.arange(ir_len) / SR
+    lo = signal.sosfilt(butter("bandpass", [250, 2200]), rng.standard_normal((ir_len, 2)), axis=0) * np.exp(-6.91 * ti / rt)[:, None]
+    hi = signal.sosfilt(butter("bandpass", [2200, 7000]), rng.standard_normal((ir_len, 2)), axis=0) * np.exp(-6.91 * ti / (rt / 2))[:, None]
+    hall = np.vstack([np.zeros((int(0.06 * SR), 2)), lo + 0.7 * hi]); hall /= np.sqrt((hall ** 2).sum(0))
+
+    def reverb(x):
+        x = x if x.ndim == 2 else np.stack([x, x], 1)
+        return np.stack([signal.fftconvolve(x[:, c], hall[:, c])[:N] for c in range(2)], 1)
+
+    send = np.full(N, db2lin(-12.0))
+    for p in placed:                                # the last 0.45 s of every phrase is thrown into the echo
+        i1 = int(p["end_s"] * SR) - int(0.25 * SR); send[max(i1 - int(0.45 * SR), 0):i1] = 1.0
+    send = signal.sosfiltfilt(butter("lowpass", 20, 1), send)
+    dl_in = signal.sosfilt(butter("bandpass", [400, 3000]), lead * send)
+    q = int(round(mix_cfg["delay_beats"] * beat * SR)); dly = np.zeros((N, 2))
+    for tap in range(1, 8):
+        g = mix_cfg["delay_feedback"] ** (tap - 1)
+        if tap * q >= N:
+            break
+        dly[tap * q:, tap % 2] += g * dl_in[: N - tap * q]
+        dly[tap * q:, (tap + 1) % 2] += 0.3 * g * dl_in[: N - tap * q]
+    dly = signal.sosfilt(butter("lowpass", 3500), dly, axis=0) * db2lin(mix_cfg["delay_db"])
+    vwet = reverb(lead + 0.6 * dly.mean(1))
+    vwet *= db2lin(rms_db(lead[active]) + mix_cfg["hall_db"] - rms_db(reverb(lead)[active]))
+    throw = np.zeros((N, 2))
+    for end in spec.get("hall_throws", []):         # last bar before `end` rings into the hall
+        n = dst(end) - dst(end - 1)
+        throw[dst(end - 1):dst(end)] = (lanes["music"] + lanes["drums"])[dst(end - 1):dst(end)] * (np.linspace(0, 1, n) ** 2)[:, None]
+    bus_in = perc_rev + 0.6 * amb + 0.5 * throw + sum(amt * bed_by_source[s] for s, amt in mix_cfg["bed_hall_send"].items() if s in bed_by_source)
+    mwet = reverb(bus_in) * db2lin(mix_cfg["hall_bus_db"]) if np.any(bus_in) else np.zeros((N, 2))
+
+    # --- lanes, bus glue, soft clip, loudness, limiter
+    tail = np.clip((N - np.arange(N)) / (min(3.0, spec.get("tail_s", 6.0) / 2) * SR), 0, 1)[:, None]
+    out = {"vocals": (np.stack([lead, lead], 1) + vwet + dly + fx["vocals"]) * tail,
+           "drums": (lanes["drums"] + perc + fx["drums"]) * tail,
+           "music": (lanes["music"] + fx["music"] + amb + mwet) * tail,
+           "bass": (lanes["bass"] + fx["bass"]) * tail}
+    mix = sum(out.values())
+    e = env_db(mix, 30, 250)
+    g_thr = np.percentile(e[e > -50], 85) - 3.0
+    bus = db2lin(-np.clip(e - g_thr, 0, None) * (1 - 1 / mix_cfg["glue_ratio"]))[:, None]
+    premix = mix * bus
+    pk = np.percentile(np.abs(premix), 99.995)
+    premix = soft_clip(premix / pk, mix_cfg["clip_knee"], 1.0) * pk
+    pre = run_dir / "_premaster.wav"
+    sf.write(pre, premix, SR, subtype="FLOAT")
+    mix_wav = run_dir / "mix.wav"
+    target = spec["target_lufs"]
+    gain = target - scorecard.loudness(pre)["lufs"]
+    for _ in range(6):                              # the limiter shaves peaks, so nudge the gain until loudness lands
+        ff(["-i", pre, "-af", f"volume={gain:.2f}dB,aresample=192000,alimiter=limit=-1.8dB:attack=5:release=80:level=disabled:latency=1,aresample={SR}",
+            "-ar", SR, "-c:a", "pcm_s24le", mix_wav])
+        got = scorecard.loudness(mix_wav)["lufs"]
+        if abs(got - target) < 0.25:
+            break
+        gain += target - got
+    pre.unlink()
+    for name, lane in out.items():                  # lanes are pre-limiter, 32-bit float so nothing clips
+        sf.write(run_dir / f"lane-{name}.wav", lane * bus * db2lin(gain), SR, subtype="FLOAT")
+    ff(["-i", mix_wav, "-c:a", "libmp3lame", "-b:a", "320k", run_dir / "mix.mp3"])
+
+    # --- source preflight: does each gridded source really hold one constant grid?
+    preflight = {}
+    for name, s in spec["sources"].items():
+        if "check_grid" in s:
+            x, sr = librosa.load(s["file"], sr=22050, mono=True, offset=s["check_grid"][0], duration=s["check_grid"][1] - s["check_grid"][0])
+            drift = scorecard.grid_drift(x, sr, s["beat_s"], s["offset_s"] - s["check_grid"][0], 0.0, len(x) / sr)
+            clear = [d for d in drift if d["on_beat"] > 1.15 * d["off_beat"]]
+            preflight[name] = {"max_drift_ms": max((abs(d["best_shift_ms"]) for d in clear), default=0.0), "windows": len(clear)}
+
+    sections = [{"name": s["name"], "kind": s["kind"], "start_s": round(s["bars"][0] * bar, 3), "end_s": round(s["bars"][1] * bar, 3)}
+                for s in spec.get("sections", [])]
+    (run_dir / "spec.json").write_text(json.dumps(spec, indent=1))
+    (run_dir / "render_info.json").write_text(json.dumps({"id": run_id, "beat_s": beat, "bar_s": bar, "placed": placed,
+                                                          "sections": sections, "preflight": preflight, "gain_db": round(float(gain), 2)}, indent=1))
+    card = scorecard.score_run(run_dir)
+    ratings.record_run(out_dir / "ratings.jsonl", spec, card["passed"], change=spec.get("notes"))
+    return run_dir, card
+
+
+# ------------------------------------------------------------------ command line
+def main(argv):
+    cmd = argv[0] if argv else ""
+    if cmd == "render":
+        spec = json.loads(Path(argv[1]).read_text())
+        run_dir, card = render(spec, argv[1])
+        print(scorecard.format_card(card)); print("run:", run_dir, "\nid:", run_dir.name)
+        return 0 if card["passed"] else 1
+    if cmd == "score":
+        card = scorecard.score_run(argv[1]); print(scorecard.format_card(card))
+        return 0 if card["passed"] else 1
+    if cmd == "rate":
+        ratings.rate(Path(argv[1]) / "ratings.jsonl", argv[2], int(argv[3]), argv[4] if len(argv) > 4 else "")
+        print("rated", argv[2], argv[3])
+        return 0
+    if cmd == "history":
+        for k, v in sorted(ratings.history(Path(argv[1]) / "ratings.jsonl").items(), key=lambda kv: kv[1]["order"]):
+            print(k, "passed" if v["passed"] else "FAILED", "score", v["score"], "|", "; ".join(v["notes"]))
+        return 0
+    if cmd == "next":
+        out = ratings.next_variant(Path(argv[1]) / "ratings.jsonl")
+        for rid, score, note in ratings.open_notes(Path(argv[1]) / "ratings.jsonl"):
+            print(f"note on {rid} (score {score}): {note}")
+        if out is None:
+            print("nothing to propose: rate a passing render first, or every one-step variant has been tried")
+            return 1
+        spec, change = out
+        spec["notes"] = change
+        print(f"next: {change['param']} {change['from']} -> {change['to']}  (base {change['base']}; {change['reason']})")
+        if "--write" in argv:
+            Path(argv[argv.index("--write") + 1]).write_text(json.dumps(spec, indent=1)); print("wrote", argv[argv.index("--write") + 1])
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

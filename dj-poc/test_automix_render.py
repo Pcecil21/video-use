@@ -1,0 +1,112 @@
+"""Acceptance test for the spec-driven renderer, on synthetic audio (no copyrighted material, no samples).
+
+It proves the contract the scorecard and the ratings loop rely on: a spec renders to a run folder named by the
+spec's id, beds and vocal phrases land on the bars the spec names, and the run is logged. Needs ffmpeg."""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+import automix
+import automix_ratings as ar
+
+SR = 48000
+BEAT = 0.5          # 120 BPM
+
+
+def click_track(seconds, first_s, beat_s=BEAT, accent_every=4):
+    """Clicks on every beat starting at first_s; the first beat of each bar is louder."""
+    x = np.zeros((int(seconds * SR), 2))
+    burst = np.hanning(240)[:, None] * np.random.default_rng(1).standard_normal((240, 2))
+    k, t = 0, first_s
+    while t < seconds - 0.05:
+        i = int(round(t * SR))
+        x[i:i + 240] += burst * (0.5 if k % accent_every == 0 else 0.2)
+        k += 1; t += beat_s
+    return x
+
+
+def tone_bursts(seconds, starts, length_s=1.0):
+    """A 'vocal': a 440 Hz tone that switches on at each start time."""
+    x = np.zeros(int(seconds * SR))
+    t = np.arange(int(length_s * SR)) / SR
+    for s in starts:
+        i = int(s * SR)
+        x[i:i + len(t)] += 0.3 * np.sin(2 * np.pi * 440 * t) * np.hanning(len(t)) ** 0.25
+    return x
+
+
+class RenderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        d = Path(cls.tmp.name)
+        sf.write(d / "bed.wav", click_track(40, first_s=0.25), SR, subtype="FLOAT")     # its bar 0 starts at 0.25 s
+        sf.write(d / "vox.wav", tone_bursts(30, starts=[5.0, 12.0]), SR, subtype="FLOAT")
+        cls.spec = {
+            "name": "synthetic", "out_dir": str(d / "out"), "bpm": 120.0, "bars": 8, "tail_s": 2.0, "target_lufs": -16.0,
+            "sections": [{"name": "verse", "kind": "verse", "bars": [0, 4]}, {"name": "drop", "kind": "drop", "bars": [4, 8]}],
+            "sources": {"bed": {"file": str(d / "bed.wav"), "beat_s": BEAT, "offset_s": 0.25},
+                        "vox": {"file": str(d / "vox.wav"), "mono": True}},
+            "beds": [{"sources": ["bed"], "lane": "drums", "at_bar": 0, "from_bar": 2, "bars": 4, "gain_db": -12.0},
+                     {"sources": ["bed"], "lane": "drums", "at_bar": 4, "from_bar": 2, "bars": 4, "gain_db": 0.0}],
+            "vocal": {"source": "vox", "slots": [{"at_bar": 1, "start": 5.0, "end": 6.0, "offset_beats": 0.0},
+                                                 {"at_bar": 5, "start": 12.0, "end": 13.0, "offset_beats": -1.0}]},
+            # ride 1.0: the vocal follows the backing's level fully, so the 12 dB louder bed makes a louder drop
+            "mix": {"vocal_over_bed_db": 0.0, "ride": 1.0, "hall_db": -20.0, "delay_db": -40.0},
+            "gates": {"key_share_min": 0.0, "vocal_vs_rest_drop_db": [-60.0, 60.0]},
+            "tunables": {"mix.hall_db": [-26.0, -8.0]},
+        }
+        cls.run_dir, cls.card = automix.render(cls.spec)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def test_run_folder_is_named_by_spec_id_and_has_every_output(self):
+        self.assertEqual(self.run_dir.name, ar.spec_id(self.spec))
+        for f in ("spec.json", "render_info.json", "scorecard.json", "mix.wav", "mix.mp3", "lane-vocals.wav", "lane-drums.wav"):
+            self.assertTrue((self.run_dir / f).exists(), f)
+
+    def test_length_is_bars_plus_tail(self):
+        self.assertAlmostEqual(sf.info(self.run_dir / "mix.wav").duration, 8 * 4 * BEAT + 2.0, delta=0.01)
+
+    def test_bed_bars_land_on_target_bars(self):
+        drums, sr = sf.read(self.run_dir / "lane-drums.wav")
+        env = np.abs(drums).mean(1)
+        # source bar 2 (an accented click) was asked for at target bars 0 and 4: the loudest click in each
+        # target bar must be on its downbeat
+        for bar in (0, 1, 4, 5):
+            a = int(bar * 4 * BEAT * sr); seg = env[a:a + int(4 * BEAT * sr)]
+            self.assertLess(np.argmax(seg) / sr, 0.01, f"bar {bar}")
+
+    def test_vocal_phrases_start_where_the_spec_says(self):
+        info = json.loads((self.run_dir / "render_info.json").read_text())
+        vox, sr = sf.read(self.run_dir / "lane-vocals.wav")
+        env = np.abs(vox).mean(1)
+        def on(t0):
+            """First moment the vocal reaches a quarter of its own peak near t0 (each phrase has its own level)."""
+            win = env[int((t0 - 0.5) * sr): int((t0 + 0.5) * sr)]
+            return np.argmax(win > 0.25 * win.max()) / sr + t0 - 0.5
+        self.assertAlmostEqual(on(1 * 4 * BEAT), 1 * 4 * BEAT, delta=0.03)                 # on bar 1's downbeat
+        self.assertAlmostEqual(on(5 * 4 * BEAT - BEAT), 5 * 4 * BEAT - BEAT, delta=0.03)   # one beat before bar 5
+        self.assertEqual([p["bar"] for p in info["placed"]], [1, 5])
+
+    def test_drop_is_louder_than_verse_and_card_says_so(self):
+        names = {c["name"]: c for c in self.card["checks"]}
+        self.assertGreater(names["drop louder than verse (dB)"]["value"], 6.0)
+        self.assertTrue(names["true peak (dBFS)"]["pass"])
+        self.assertTrue(names["beat offset in drop (ms)"]["pass"])
+
+    def test_run_is_logged_for_rating(self):
+        log = Path(self.spec["out_dir"]) / "ratings.jsonl"
+        h = ar.history(log)
+        self.assertIn(ar.spec_id(self.spec), h)
+        self.assertEqual(h[ar.spec_id(self.spec)]["passed"], self.card["passed"])
+
+
+if __name__ == "__main__":
+    unittest.main()
