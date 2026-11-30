@@ -18,6 +18,18 @@ Nothing here can hear. The scorecard covers what can be measured. Taste comes on
 
 What it works out for each song: a constant tempo grid fitted to the onsets, the stretch where that grid measurably holds, which beat starts the bar, level per bar, key and tuning. Then it separates the drop song's stems (its own vocal is dropped, its drums are left unpitched), separates the vocal unless you pass `--vocal-stem`, finds the vocal phrases, and places them: the three loudest on the drops, the phrase sung just before each on the builds, the rest on the verses in sung order.
 
+### Adding a spoken voice
+
+~~~powershell
+& $py automix.py draft <vocal song> <bed song> <drop song> --out <folder> --speech "C:\Music\speech (voice isolated).mp3" --render
+~~~
+
+With `--speech`, the speaker talks over the intro, verses and builds, and the singing is kept to the drops, so only one voice is heard at a time. The speech is never stretched or pitched. Short bursts are grouped into lines with their pauses kept; lines go on bar lines in spoken order; a long closing line is saved for the build into the final drop; verse 2 repeats the lines. `--skip-speech 24.1` leaves a line out. Use a voice-isolated file: draft does not separate speech from music.
+
+If the sung vocal's tempo is more than 15% from the mix tempo, it is left at its own speed and each sung line starts on a bar line.
+
+First use, 2026-11-29: `We-Coming-01\runs\3b5fc233f3` (Deion Sanders over Anders Ponsaing "Offshore", Ben Böhmer "Beyond Beliefs" drops, James Vincent McMorrow "Higher Love" hook), scorecard passed with no spec edits, speech 4–7 dB over the bed.
+
 Things to know:
 
 - **It cannot read lyrics.** It prints each placed phrase with its time in the vocal song. Listen to those times, and pass `--skip 62.3,140.9` to leave lines out.
