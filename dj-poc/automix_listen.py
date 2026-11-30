@@ -11,6 +11,7 @@ weight the scores deserve. See AUTOMIX.md -> Listening scorer.
 
 Needs the `audiobox-aesthetics` package (weights download from Hugging Face on first use).
 """
+import hashlib
 import json
 import sys
 import warnings
@@ -22,13 +23,43 @@ AXES = ("PQ", "PC", "CE", "CU")
 _predictor = None
 
 
+# The model weights are pinned: one exact revision of the Hugging Face repo, and the SHA-256 of the weights
+# file recorded when it was first calibrated (2026-11-29). A different file is refused, so a changed or
+# tampered upstream cannot silently replace the scorer. The file is safetensors (tensors only, no pickled code).
+MODEL_REPO = "facebook/audiobox-aesthetics"
+MODEL_REVISION = "9b1dd8e5df9af7216e836a98974fe3b82c56ded6"
+MODEL_SHA256 = "a5a3c2412649cc2384ec525ffd5180ce6c4778f43bed6108e0a1303de04d014e"
+
+
+def verify_sha256(path, expected):
+    """Raise unless the file's SHA-256 is exactly `expected`."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    if h.hexdigest() != expected:
+        raise RuntimeError(f"listening model weights do not match the pinned hash: {path} is {h.hexdigest()}, expected {expected}")
+
+
 def _load():
-    """Load the model once per process (about 13 s)."""
+    """Load the pinned, hash-checked model once per process (about 13 s)."""
     global _predictor
     if _predictor is None:
         warnings.filterwarnings("ignore")
-        from audiobox_aesthetics.infer import initialize_predictor
-        _predictor = initialize_predictor()
+        import torch
+        from huggingface_hub import snapshot_download
+        from audiobox_aesthetics.infer import AXES_NAME, AesMultiOutput, AesPredictor, Normalize
+        local = Path(snapshot_download(MODEL_REPO, revision=MODEL_REVISION, allow_patterns=["config.json", "model.safetensors"]))
+        verify_sha256(local / "model.safetensors", MODEL_SHA256)
+        # Build the predictor from the verified local folder. The package's own loader fetches the repo's
+        # latest revision by name, which is exactly what the pin is there to avoid.
+        model = AesMultiOutput.from_pretrained(str(local), local_files_only=True)
+        p = AesPredictor.__new__(AesPredictor)
+        p.checkpoint_pth, p.precision, p.batch_size, p.data_col, p.sample_rate = None, "bf16", 1, "path", 16000
+        p.device = torch.device("cpu")
+        p.model = model.to(p.device).eval()
+        p.target_transform = {a: Normalize(mean=model.target_transform[a]["mean"], std=model.target_transform[a]["std"]) for a in AXES_NAME}
+        _predictor = p
     return _predictor
 
 

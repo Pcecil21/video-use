@@ -50,6 +50,25 @@ class AestheticsTests(unittest.TestCase):
         self.assertEqual(fake.calls, [[(0, 30)], [(30, 62)]])
 
 
+class PinnedWeightsTests(unittest.TestCase):
+    """The scorer's weights are pinned by hash, so a changed or tampered download is refused."""
+
+    def test_matching_file_is_accepted_and_any_other_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "model.safetensors"
+            f.write_bytes(b"known weights")
+            import hashlib
+            good = hashlib.sha256(b"known weights").hexdigest()
+            al.verify_sha256(f, good)                      # no error
+            f.write_bytes(b"known weights, tampered")
+            with self.assertRaises(RuntimeError):
+                al.verify_sha256(f, good)
+
+    def test_the_pin_names_one_exact_revision_and_hash(self):
+        self.assertRegex(al.MODEL_REVISION, r"^[0-9a-f]{40}$")
+        self.assertRegex(al.MODEL_SHA256, r"^[0-9a-f]{64}$")
+
+
 class AgreementTests(unittest.TestCase):
     def test_counts_pairs_where_the_scorer_prefers_what_pete_preferred(self):
         scores = {"v1": {"PQ": 6.4, "CE": 5.6}, "v2": {"PQ": 7.0, "CE": 6.6}, "v3": {"PQ": 7.7, "CE": 6.8}, "v4": {"PQ": 6.7, "CE": 6.4}}
