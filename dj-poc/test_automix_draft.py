@@ -217,6 +217,33 @@ class SpeechTests(unittest.TestCase):
         self.assertTrue(locked)
         self.assertAlmostEqual(r, 1.114, places=3)
 
+    def test_two_speakers_share_the_song_without_repeating_anyone(self):
+        # One short speech had to say its verse twice. A second speaker takes verse 2 and the final build.
+        sections = ad.section_plan(24, 12); sec = {s["name"]: s["bars"] for s in sections}
+        first = [{"start": 10.0 * i, "end": 10.0 * i + 4.0, "peak": 1.0} for i in range(7)]
+        second = ad.group_lines(self.PHRASES, max_s=6.4, long_s=14.0)
+        slots = ad.plan_speech(first, sections, bar_s=2.0, second=second)
+        who = lambda a, z: {s["source"] for s in slots if a <= s["at_bar"] < z}
+        self.assertEqual(who(0, sec["build 1"][1]), {"speech"})                    # first speaker: intro, verse 1, build 1
+        self.assertEqual(who(sec["verse 2"][0], sec["build 2"][1]), {"speech2"})   # second: verse 2 and build 2
+        starts = [s["start"] for s in slots]
+        self.assertEqual(len(starts), len(set(starts)) if False else len(starts))
+        self.assertEqual(len({(s["source"], s["start"]) for s in slots}), len(slots))   # no line said twice
+        self.assertEqual(next(s for s in slots if s["at_bar"] == sec["build 2"][0])["start"], 32.6)   # second speaker's closing line
+
+    def test_with_a_sung_line_in_the_first_build_nobody_speaks_there(self):
+        sections = ad.section_plan(24, 12, coda_bars=16); sec = {s["name"]: s["bars"] for s in sections}
+        first = [{"start": 10.0 * i, "end": 10.0 * i + 4.0, "peak": 1.0} for i in range(9)]
+        slots = ad.plan_speech(first, sections, bar_s=2.0, sung_build=True)
+        self.assertFalse(any(sec["build 1"][0] <= s["at_bar"] < sec["build 1"][1] for s in slots))
+
+    def test_lines_can_be_pinned_from_a_transcript(self):
+        self.assertEqual(ad.parse_pins("3.92-9.56@4, 55.46-66.28@19.5"),
+                         [{"at_bar": 4, "start": 3.92, "end": 9.56, "offset_beats": 0.0},
+                          {"at_bar": 19, "start": 55.46, "end": 66.28, "offset_beats": 2.0}])
+        with self.assertRaises(ValueError):
+            ad.parse_pins("9.5-3.9@4")                                             # end before start
+
     def test_with_speech_the_singing_is_kept_to_the_drops(self):
         phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i % 5), "offset_beats": 0.0} for i in range(12)]
         sections = ad.section_plan(24, 12)

@@ -11,6 +11,9 @@ effects are added from a sample kit, and the mix settings. `render(spec)`:
 
 Command line:
   python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--speech <file>] [--skip-speech <s,...>] [--hooks <s,...>] [--render]
+                            [--speech2 <file>] [--speech-lines "s-e@bar,..."] [--speech2-lines ...] [--separate-speech] [--separate-speech2]
+                            [--vocal-lines "s-e@bar, s-e<bar, s-e@bar~"]
+  python automix.py words   <out_dir> <audio file> ...        (uploads to ElevenLabs Scribe; prints the lines)
   python automix.py render  <spec.json> [--no-listen]
   python automix.py score   <run folder>
   python automix.py listen  <out_dir> <run id>
@@ -387,20 +390,27 @@ def render(spec, spec_path=None, listen=False):
     talk = np.zeros(N)
     if spec.get("speech"):
         scfg = {"pad_before_s": 0.10, "pad_after_s": 0.35, "highpass_hz": 110, "comp_ratio": 3.0, "over_bed_db": 11.0, **spec["speech"]}
-        ssrc = sources[scfg["source"]]
-        sp = ssrc.audio if ssrc.audio.ndim == 1 else ssrc.audio.mean(1)
-        for sos in (butter("highpass", scfg["highpass_hz"]), biquad("peak", 250, 1.0, -2.0), biquad("peak", 3500, 1.0, 2.5)):
-            sp = signal.sosfilt(sos, sp)
-        e = env_db(sp, 5, 120)
-        sp = sp * db2lin(-np.clip(e - np.percentile(e[e > e.max() - 40], 50), 0, None) * (1 - 1 / scfg["comp_ratio"]))
-        for slot in scfg["slots"]:
-            a = ssrc.at(slot["start"] - scfg["pad_before_s"]); b = ssrc.at(slot["end"] + scfg["pad_after_s"])
-            clip = edges(sp[max(a, 0):b], 0.03, 0.2)
-            pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(scfg["pad_before_s"] * ssrc.ratio * SR)
-            add(talk, clip, pos)
-            placed.append({"bar": slot["at_bar"], "kind": "speech", "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
-        te = env_db(talk, 5, 200); t_active = te > te.max() - 30
-        talk = talk * db2lin((ref + scfg["over_bed_db"] - rms_db(talk[t_active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
+        # A slot may name its own source, so two speakers can share a mix. Each speaker is treated and levelled
+        # on their own, so a quiet recording and a loud one end up equally clear.
+        for name in dict.fromkeys(slot.get("source", scfg["source"]) for slot in scfg["slots"]):
+            ssrc = sources[name]
+            sp = ssrc.audio if ssrc.audio.ndim == 1 else ssrc.audio.mean(1)
+            for sos in (butter("highpass", scfg["highpass_hz"]), biquad("peak", 250, 1.0, -2.0), biquad("peak", 3500, 1.0, 2.5)):
+                sp = signal.sosfilt(sos, sp)
+            e = env_db(sp, 5, 120)
+            sp = sp * db2lin(-np.clip(e - np.percentile(e[e > e.max() - 40], 50), 0, None) * (1 - 1 / scfg["comp_ratio"]))
+            one = np.zeros(N)
+            for slot in scfg["slots"]:
+                if slot.get("source", scfg["source"]) != name:
+                    continue
+                a = ssrc.at(slot["start"] - scfg["pad_before_s"]); b = ssrc.at(slot["end"] + scfg["pad_after_s"])
+                clip = edges(sp[max(a, 0):b], 0.03, 0.2)
+                pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(scfg["pad_before_s"] * ssrc.ratio * SR)
+                add(one, clip, pos)
+                placed.append({"bar": slot["at_bar"], "kind": "speech", "source": name,
+                               "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
+            te = env_db(one, 5, 200); t_active = te > te.max() - 30
+            talk += one * db2lin((ref + scfg["over_bed_db"] - rms_db(one[t_active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
 
     # --- space: one long dark hall + beat-synced echo with throws on phrase ends
     rt = mix_cfg["hall_rt_s"]; ir_len = int((rt + 0.7) * SR); ti = np.arange(ir_len) / SR
@@ -531,7 +541,11 @@ def main(argv):
         skip = [float(x) for x in opt("--skip").split(",")] if opt("--skip") else []
         skip_speech = [float(x) for x in opt("--skip-speech").split(",")] if opt("--skip-speech") else []
         spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
-                                   speech=opt("--speech"), exclude_speech=skip_speech,
+                                   speech=opt("--speech"), exclude_speech=skip_speech, speech2=opt("--speech2"),
+                                   vocal_pins=automix_draft.parse_pins(opt("--vocal-lines")) if opt("--vocal-lines") else None,
+                                   speech_pins=automix_draft.parse_pins(opt("--speech-lines")) if opt("--speech-lines") else None,
+                                   speech2_pins=automix_draft.parse_pins(opt("--speech2-lines")) if opt("--speech2-lines") else None,
+                                   separate_speech=[t for t, f in (("speech", "--separate-speech"), ("speech2", "--separate-speech2")) if f in argv],
                                    hooks=[float(x) for x in opt("--hooks").split(",")] if opt("--hooks") else None)
         print(automix_draft.describe(spec)); print("wrote", Path(opt("--out")) / "spec.json")
         if "--render" not in argv:
@@ -539,6 +553,18 @@ def main(argv):
         run_dir, card = render(spec, listen="--no-listen" not in argv)
         print(scorecard.format_card(card)); print("run:", run_dir, "\nid:", run_dir.name)
         return 0 if card["passed"] else 1
+    if cmd == "words":                               # transcribe voices so lines can be placed by what they say
+        import automix_words
+        if len(argv) < 3:
+            print("usage: automix.py words <out_dir> <audio file> [<audio file> ...]   (uploads each file to ElevenLabs Scribe)")
+            return 2
+        for f in argv[2:]:
+            out = automix_words.transcribe(f, Path(argv[1]) / "words")
+            lines = automix_words.sentences(json.loads(out.read_text(encoding="utf-8")))
+            print(f"\n{Path(f).name}: {len(lines)} lines")
+            for l in lines:
+                print(f"  {l['start']:7.2f}-{l['end']:7.2f}  {l['text']}")
+        return 0
     if cmd == "listen":                              # score a run that was rendered without the scorer
         out_dir, run_id = Path(argv[1]), argv[2]
         log = out_dir / "ratings.jsonl"; h = ratings.history(log)[run_id]

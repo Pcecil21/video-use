@@ -277,7 +277,49 @@ def vocal_ratio(mix_beat, vocal_beat, limit=0.15):
     return (r, True) if abs(r - 1) <= limit else (1.0, False)
 
 
-def plan_speech(lines, sections, bar_s, exclude=()):
+def parse_pins(text):
+    """Lines pinned by hand, usually from a transcript: "start-end@bar, ...". A half bar ("@19.5") is two beats
+    into bar 19."""
+    out = []
+    for item in text.split(","):
+        item = item.strip()
+        distant = item.endswith("~")                                 # "~": heard from far away, quiet
+        item = item.rstrip("~")
+        sep = "<" if "<" in item else "@"                            # "<bar": the line ENDS half a second before that bar
+        span, bar = item.split(sep)
+        a, b = (float(x) for x in span.split("-"))
+        if b <= a:
+            raise ValueError(f"pinned line {item!r} ends before it starts")
+        whole = int(float(bar))
+        pin = {"at_bar": whole, "start": a, "end": b, "offset_beats": round((float(bar) - whole) * 4, 3)}
+        if sep == "<":
+            pin["ends_before_bar"] = float(bar)
+        if distant:
+            pin["distant"] = True
+        out.append(pin)
+    return out
+
+
+def resolve_pins(pins, bar_s, beat_s, lines=None, ratio=1.0):
+    """Turn pins into slots: work out where an "ends before bar" line must start, and give each cut the lead-in
+    and tail the words around it allow (from the transcript when there is one)."""
+    out = []
+    for pin in pins:
+        s = {k: v for k, v in pin.items() if k != "ends_before_bar"}
+        if "ends_before_bar" in pin:
+            start_t = pin["ends_before_bar"] * bar_s - 0.5 - (pin["end"] - pin["start"]) * ratio
+            s["at_bar"] = int(start_t // bar_s)
+            s["offset_beats"] = round((start_t - s["at_bar"] * bar_s) / beat_s, 3)
+        if lines:
+            import automix_words
+            before, after = automix_words.neighbours(lines, pin["start"], pin["end"])
+            s["pad_before_s"] = round(min(0.35, max(0.1, before - 0.1)), 2)
+            s["pad_after_s"] = round(min(1.5, max(0.3, after - 0.15)), 2)
+        out.append(s)
+    return out
+
+
+def plan_speech(lines, sections, bar_s, exclude=(), second=None, sung_build=False):
     """Put spoken lines on bars: one in the intro, four per verse, one per build, one in the outro, in the order
     they were spoken, starting on the bar line. A long last line (a speech usually ends on its point) is kept
     for the build into the final drop. Nothing is spoken on a drop: the sung hook has those."""
@@ -291,9 +333,10 @@ def plan_speech(lines, sections, bar_s, exclude=()):
     if not queue:
         queue = [l for l in ok if l is not finale]
     slots, i = [], 0
+    who = "speech"
 
     def put(bar, line):
-        slots.append({"at_bar": int(bar), "start": line["start"], "end": line["end"], "offset_beats": 0.0})
+        slots.append({"at_bar": int(bar), "start": line["start"], "end": line["end"], "offset_beats": 0.0, "source": who})
 
     def nxt():
         nonlocal i
@@ -304,8 +347,18 @@ def plan_speech(lines, sections, bar_s, exclude=()):
     put(4, nxt())
     for k in range(4):
         put(sec["verse 1"][0] + 4 * k, nxt())
-    if fresh():                                                      # builds and outro are not padded with repeats
-        put(sec["build 1"][0], nxt())
+    if fresh() and not sung_build:                                   # builds and outro are not padded with repeats,
+        put(sec["build 1"][0], nxt())                                # and nobody talks over a sung build
+    if second:                                                       # a second speaker takes verse 2 and the last build
+        who = "speech2"
+        ok2 = [l for l in second if not any(abs(l["start"] - e) < 0.5 for e in exclude)]
+        fin2 = ok2[-1] if ok2 and not fits(ok2[-1], 3.5) and fits(ok2[-1], 7.5) else None
+        short2 = [l for l in ok2 if l is not fin2 and fits(l, 3.5)]
+        for k, line in enumerate(short2[-4:]):                       # the lines that lead up to their closing one
+            put(sec["verse 2"][0] + 4 * k, line)
+        if fin2 or len(short2) > 4:
+            put(sec["build 2"][0], fin2 or short2[-5])
+        return slots
     for k in range(4):
         put(sec["verse 2"][0] + 4 * k, nxt())                        # verse 2 does repeat: a speech's lines bear it
     if finale or fresh():
@@ -551,9 +604,10 @@ def _bar_time(an, k):
 
 # ------------------------------------------------------------------ the draft
 def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_track, separator=separate, kit=DEFAULT_KIT, log=print,
-          speech=None, exclude_speech=(), hooks=None):
+          speech=None, exclude_speech=(), hooks=None, speech2=None, speech_pins=None, speech2_pins=None, separate_speech=(), vocal_pins=None):
     """Analyze three songs and return an automix spec (also written to <out_dir>/spec.json)."""
     out_dir = Path(out_dir); work = out_dir / "draft"; work.mkdir(parents=True, exist_ok=True)
+    given = {"speech": speech, "speech2": speech2}          # the files as passed in, before any voice separation
     log("analyzing drop song ..."); d = analyze(drop, work, tracker)
     beat = d["period"]; bar_s = 4 * beat
     log("analyzing bed song ..."); b = analyze(bed, work, tracker, target_period=beat)
@@ -602,14 +656,38 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     phrases = find_phrases(vx.mean(1), vsr, gap_s=0.8)    # a sung line runs through its breaths
     for p in phrases:
         p["offset_beats"] = phrase_offset_beats(p["start"], v["period"], v["offset"], v["downbeat_index"])
-    if locked:
+    import automix_words
+    words_dir = out_dir / "words"
+    originals = {"vox": (vocal_stem, vocal), "speech": (speech,), "speech2": (speech2,)}   # names a transcript may carry
+    lines_of = {k: automix_words.load_lines(words_dir, *v) for k, v in originals.items()}
+    if vocal_pins:                                        # a producer chose the sung lines by their words
+        slots = resolve_pins(vocal_pins, bar_s, beat, lines=lines_of["vox"], ratio=ratio)
+    elif locked:
         slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude, hooks_only=speech is not None, hooks=hooks)
     else:                                                 # too far from the mix tempo: own speed, off the drops
         slots = plan_float(phrases, sections, bar_s, beat, hooks=hooks, exclude=exclude, verses=speech is None)
     speech_slots = []
-    if speech is not None:                                # a spoken voice: grouped into lines, placed unstretched
-        sx, ssr = librosa.load(speech, sr=16000, mono=True)
-        speech_slots = plan_speech(group_lines(find_phrases(sx, ssr), max_s=3.3 * bar_s, long_s=7.2 * bar_s), sections, bar_s, exclude_speech)
+    if speech is not None:                                # spoken voices: grouped into lines, placed unstretched
+        files = {"speech": speech, "speech2": speech2}
+        for tag in separate_speech:                       # a speech with music under it: keep only the voice
+            log(f"separating {tag} from its music ..."); files[tag] = separator(Path(files[tag]), tag, work)["vocals"]
+        speech, speech2 = files["speech"], files["speech2"]
+
+        def spoken(path):
+            sx, ssr = librosa.load(path, sr=16000, mono=True)
+            return group_lines(find_phrases(sx, ssr), max_s=3.3 * bar_s, long_s=7.2 * bar_s)
+
+        auto = plan_speech(spoken(speech) if not speech_pins else [], sections, bar_s, exclude_speech,
+                           second=spoken(speech2) if speech2 and not speech2_pins else None, sung_build=not locked) \
+            if not (speech_pins and (speech2_pins or not speech2)) else []
+        if speech_pins and speech2 and not speech2_pins:  # first speaker pinned, second automatic
+            auto = [s for s in plan_speech(spoken(speech2)[:1], sections, bar_s, exclude_speech, second=spoken(speech2), sung_build=True)
+                    if s["source"] == "speech2"]
+        speech_slots = ([dict(s, source="speech") for s in resolve_pins(speech_pins or [], bar_s, beat)] + auto
+                        + [dict(s, source="speech2") for s in resolve_pins(speech2_pins or [], bar_s, beat)])
+        for s in speech_slots:                            # speech pads are fixed in the renderer; these keys are for sung cuts
+            s.pop("pad_before_s", None); s.pop("pad_after_s", None)
+        speech_slots.sort(key=lambda s: (s["at_bar"], s["offset_beats"]))
         if not speech_slots:
             raise ValueError(f"{Path(speech).name}: no spoken lines found")
     if len(slots) < (2 if speech is not None or not locked else 4):
@@ -662,6 +740,8 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     }
     if speech is not None:
         spec["sources"]["speech"] = {"file": str(speech), "mono": True}
+        if speech2 is not None:
+            spec["sources"]["speech2"] = {"file": str(speech2), "mono": True}
         spec["speech"] = {"source": "speech", "slots": speech_slots}
         spec["notes"]["drafted_from"]["speech"] = str(speech)
     if kit is not None:
@@ -688,6 +768,10 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
                             {"sample": "chime_slow_down", "loop": False, "at_bars": [0], "gain": 0.035},
                             {"sample": "chime_down", "loop": False, "at_bars": [sec["verse 2"][0]], "gain": 0.05}]
     (out_dir / "spec.json").write_text(json.dumps(spec, indent=1))
+    # A transcript may be named after the original recording or after the separated voice: both share one timeline.
+    lines_of.update({k: automix_words.load_lines(words_dir, spec["sources"][k]["file"], given[k]) for k in given if k in spec["sources"]})
+    if any(lines_of.values()):                            # some voices have been transcribed: write the words down
+        (out_dir / "lyric_sheet.md").write_text(automix_words.lyric_sheet(spec, lines_of), encoding="utf-8")
     return spec
 
 
@@ -704,5 +788,5 @@ def describe(spec):
     lines += [f"   bar {s['at_bar']:3d} <- {s['start']:7.2f}-{s['end']:7.2f} s" for s in spec["vocal"]["slots"]]
     if spec.get("speech"):
         lines.append("spoken lines placed (mix bar <- time in the speech file); --skip-speech <time> leaves one out:")
-        lines += [f"   bar {s['at_bar']:3d} <- {s['start']:7.2f}-{s['end']:7.2f} s" for s in spec["speech"]["slots"]]
+        lines += [f"   bar {s['at_bar']:3d} <- {s['start']:7.2f}-{s['end']:7.2f} s  ({s.get('source', 'speech')})" for s in spec["speech"]["slots"]]
     return "\n".join(lines)

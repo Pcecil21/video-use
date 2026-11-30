@@ -34,9 +34,34 @@ Sung lines run through breaths (pauses under 0.8 s), and each cut keeps up to 0.
 
 First use, 2026-11-29: `We-Coming-01\runs\3b5fc233f3` (Deion Sanders over Anders Ponsaing "Offshore", Ben Böhmer "Beyond Beliefs" drops, James Vincent McMorrow "Higher Love" hook), scorecard passed with no spec edits, speech 4–7 dB over the bed.
 
+### Placing lines by their words (the producer pass)
+
+Level and pauses cannot tell a chorus from a verse or a punchline from a throat-clear. On the first speech song, working without words produced a "chorus" that ran into the next verse, a build line cut mid-phrase, and a "closing line" that was 2.6 s of speech and 8 s of nothing. So the words are read first, then the lines are placed.
+
+1. **Get the words.** `automix.py words <out_dir> <audio file> ...` transcribes each file with ElevenLabs Scribe and prints its lines with times. **This uploads the audio**, so it only runs when you ask. Transcribe the separated voice (`<out_dir>\draft\vocal_vocals.wav`) for a song, or the speech file itself. Transcripts are cached in `<out_dir>\words\transcripts\`.
+2. **Read the sheet.** Once any voice is transcribed, `draft` writes `<out_dir>\lyric_sheet.md`: what it placed, with the words, then every line of every voice with its time.
+3. **Choose, then pin.** Deciding which words belong where is a judgement, made by a person or an agent reading the sheet. Give the decision back with pins:
+
+| Pin | Meaning |
+| --- | --- |
+| `17.06-21.78@8` | the line starts on bar 8 (`@8.5` is two beats later) |
+| `17.06-21.78<32` | the line **ends** half a second before bar 32, so it lands into a drop |
+| `0.66-5.44@0.5~` | `~` makes it distant: quiet, narrow, mostly reverb |
+
+`--vocal-lines` pins sung lines, `--speech-lines` and `--speech2-lines` pin each speaker. A second speaker comes from `--speech2`; add `--separate-speech` or `--separate-speech2` when a speech has music under it. Pinned sung cuts take their lead-in and tail from the transcript, so they never run into the next words.
+
+How the choosing was done on the first song, as a starting point (reduce until every line has a job):
+
+- **One idea.** Find the thought the voices share and cut every line that is not about it.
+- **Let voices answer each other.** A sung question before a spoken answer; a spoken instruction before the sung line that carries it out.
+- **The most important line goes last before a drop,** and nothing follows it. A short line placed in the half-bar of silence before the drop is heard alone.
+- **A singer's resolution is saved for the end.** Use the yearning line early and the answering line in the coda.
+- **Keep passages whole.** Three sentences spoken in a row with their pauses beat three sentences stitched together.
+- **Leave space.** A build with no words is allowed.
+
 Things to know:
 
-- **It cannot read lyrics.** It prints each placed phrase with its time in the vocal song. Listen to those times, and pass `--skip 62.3,140.9` to leave lines out.
+- **It cannot read lyrics** unless you run `words` first. It prints each placed phrase with its time in the vocal song. Listen to those times, and pass `--skip 62.3,140.9` to leave lines out.
 - **Analysis is cached** in `<out_dir>\draft\`. A re-run, or a run that was cut off, picks up where it stopped. A first run took about 8 minutes for three songs on this PC.
 - **It stops with a reason** when a song has no 30-second stretch at a steady tempo, the drop song has no 8 bars before its loud section, or the bed has fewer than 26 steady audible bars.
 - **One arrangement shape:** intro 8, verse 16, build 8, drop, verse 16, build 8, drop, outro. Drops are 8, 16 or 24 bars depending on the drop song.

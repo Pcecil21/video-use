@@ -141,6 +141,22 @@ class RenderTests(unittest.TestCase):
         quiet = np.abs(vox[int(14.5 * sr): int(15.5 * sr)]).mean()
         self.assertGreater(seg, 5 * quiet)
 
+    def test_two_speech_sources_can_share_one_mix(self):
+        d = Path(self.tmp.name)
+        sf.write(d / "talk_a.wav", tone_bursts(20, starts=[2.0], length_s=1.0), SR, subtype="FLOAT")
+        sf.write(d / "talk_b.wav", tone_bursts(20, starts=[4.0], length_s=1.0), SR, subtype="FLOAT")
+        spec = json.loads(json.dumps(self.spec)); spec["mix"]["hall_db"] = -16.0
+        spec["sources"]["a"] = {"file": str(d / "talk_a.wav"), "mono": True}
+        spec["sources"]["b"] = {"file": str(d / "talk_b.wav"), "mono": True}
+        spec["speech"] = {"source": "a", "slots": [{"at_bar": 2, "start": 2.0, "end": 3.0},
+                                                    {"at_bar": 6, "start": 4.0, "end": 5.0, "source": "b"}]}
+        run_dir, card = automix.render(spec)
+        vox, sr = sf.read(run_dir / "lane-vocals.wav")
+        lvl = lambda t: np.abs(vox[int((t + 0.1) * sr): int((t + 0.9) * sr)]).mean()
+        quiet = lvl(14.6)
+        self.assertGreater(lvl(2 * 4 * BEAT), 5 * quiet)      # speaker a on bar 2
+        self.assertGreater(lvl(6 * 4 * BEAT), 5 * quiet)      # speaker b on bar 6
+
     def test_a_failing_listening_scorer_cannot_lose_the_render(self):
         # Real case: the scorer crashed the process after the mix was written and before the run was logged.
         import sys
