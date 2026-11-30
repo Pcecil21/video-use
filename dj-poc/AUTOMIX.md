@@ -4,6 +4,37 @@ One renderer for mashups, driven by a JSON spec. Every render is checked by a sc
 
 Nothing here can hear. The scorecard covers what can be measured. Taste comes only from the ratings you give.
 
+## Start from three songs: `draft`
+
+~~~powershell
+& $py automix.py draft "C:\Music\vocal song.mp3" "C:\Music\bed song.mp3" "C:\Music\drop song.mp3" --out C:\path\to\out_dir --render
+~~~
+
+`draft` writes `<out_dir>\spec.json` and prints what it decided. With `--render` it renders and scores it straight away. Roles:
+
+- **Vocal song:** supplies the only lead vocal. It is never pitch-shifted.
+- **Bed song:** its quietest audible stretch sits under the verses.
+- **Drop song:** sets the tempo, so it is never time-stretched. Its longest loud run is the drop, the 8 bars before that are the build, and what follows is the outro.
+
+What it works out for each song: a constant tempo grid fitted to the onsets, the stretch where that grid measurably holds, which beat starts the bar, level per bar, key and tuning. Then it separates the drop song's stems (its own vocal is dropped, its drums are left unpitched), separates the vocal unless you pass `--vocal-stem`, finds the vocal phrases, and places them: the three loudest on the drops, the phrase sung just before each on the builds, the rest on the verses in sung order.
+
+Things to know:
+
+- **It cannot read lyrics.** It prints each placed phrase with its time in the vocal song. Listen to those times, and pass `--skip 62.3,140.9` to leave lines out.
+- **Analysis is cached** in `<out_dir>\draft\`. A re-run, or a run that was cut off, picks up where it stopped. A first run took about 8 minutes for three songs on this PC.
+- **It stops with a reason** when a song has no 30-second stretch at a steady tempo, the drop song has no 8 bars before its loud section, or the bed has fewer than 26 steady audible bars.
+- **One arrangement shape:** intro 8, verse 16, build 8, drop, verse 16, build 8, drop, outro. Drops are 8, 16 or 24 bars depending on the drop song.
+- **Phrase choice is by loudness and order, not meaning.** Expect to adjust `vocal.slots` in the spec when a different line should be the hook.
+
+Checked on real songs, 2026-11-29, both rendered with no spec edits and passing the scorecard:
+
+| Vocal × bed × drop | Run | Notes |
+| --- | --- | --- |
+| Holocene × The Mighty Rio Grande × M83 Outro | `Draft-Trio-01\runs\32d196c69f` | vocal stem supplied; no warnings |
+| White Ferrari × A Gallant Gentleman × A Moment Apart (Skyxan Remix) | `Draft-Trio-02\runs\3ae93d8c58` | fully automatic; three warnings: verses 32–40 ms off the grid on a soft bed |
+
+Draft also caught an error in the hand-built version of the first mix: the downbeat vote had been counted against the wrong offset, which put M83 half a bar off and Rio Grande one beat off. Draft counts the vote against the offset it stores.
+
 ## The loop
 
 Run from `dj-poc\` with the DJ Mix Python (`%LOCALAPPDATA%\dj-mix\venv\Scripts\python.exe`). Needs FFmpeg and the Rubber Band executable the other PoC tools use.
