@@ -64,5 +64,18 @@ class SheetTests(unittest.TestCase):
         self.assertIn("- 63.50-65.40  Worlds are turning,", sheet)
 
 
+class ConsoleTests(unittest.TestCase):
+    def test_printing_a_file_name_outside_the_windows_code_page_does_not_crash(self):
+        # Bug: `automix.py words` died with UnicodeEncodeError after transcribing a file named
+        # "Any Given Sunday ｜ Locker Room Speech" because the Windows console encoding (cp1252) has no "｜".
+        import io
+        import automix
+        out = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")
+        automix.safe_console(out)
+        print("Any Given Sunday ｜ Locker Room Speech.mp3: 78 lines", file=out)
+        out.flush()
+        self.assertIn(b"Any Given Sunday ? Locker Room Speech", out.buffer.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

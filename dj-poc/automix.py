@@ -522,7 +522,14 @@ def _listen(run_dir):
 
 
 # ------------------------------------------------------------------ command line
+def safe_console(stream):
+    """Song and video file names often hold characters the Windows console encoding lacks (e.g. a full-width bar).
+    Print "?" for those instead of crashing halfway through a command."""
+    stream.reconfigure(errors="replace")
+
+
 def main(argv):
+    safe_console(sys.stdout)
     cmd = argv[0] if argv else ""
     if cmd == "render":
         spec = json.loads(Path(argv[1]).read_text())
