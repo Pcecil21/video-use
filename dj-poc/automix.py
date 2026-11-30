@@ -10,6 +10,7 @@ effects are added from a sample kit, and the mix settings. `render(spec)`:
      <out_dir>/ratings.jsonl so it can be rated and used as the base for the next variant.
 
 Command line:
+  python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--render]
   python automix.py render  <spec.json> [--no-listen]
   python automix.py score   <run folder>
   python automix.py listen  <out_dir> <run id>
@@ -479,6 +480,20 @@ def main(argv):
         heard = ratings.history(Path(spec["out_dir"]) / "ratings.jsonl")[run_dir.name]["listen"]
         if heard:
             print("listening scorer (advisory, 1-10):", heard)
+        return 0 if card["passed"] else 1
+    if cmd == "draft":                               # three songs in, a spec out (analysis is cached, so re-running resumes)
+        import automix_draft
+        opt = lambda flag: argv[argv.index(flag) + 1] if flag in argv else None
+        if len(argv) < 4 or not opt("--out"):
+            print("usage: automix.py draft <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,s,...>] [--render]")
+            return 2
+        skip = [float(x) for x in opt("--skip").split(",")] if opt("--skip") else []
+        spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip)
+        print(automix_draft.describe(spec)); print("wrote", Path(opt("--out")) / "spec.json")
+        if "--render" not in argv:
+            return 0
+        run_dir, card = render(spec, listen="--no-listen" not in argv)
+        print(scorecard.format_card(card)); print("run:", run_dir, "\nid:", run_dir.name)
         return 0 if card["passed"] else 1
     if cmd == "listen":                              # score a run that was rendered without the scorer
         out_dir, run_id = Path(argv[1]), argv[2]

@@ -1,0 +1,181 @@
+"""Acceptance tests for `automix draft`: turning three songs into a spec without hand edits.
+
+Each analysis step is tested on synthetic audio where the right answer is known, because each one replaces a
+judgement that was made by hand (and sometimes made wrong) on 2026-11-29. The last test drafts a spec from
+three synthetic "songs", renders it, and requires the scorecard to pass. The beat tracker and the stem
+separator are stood in for, so the tests need only ffmpeg."""
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+import automix
+import automix_draft as ad
+
+SR = 22050
+
+
+def clicks(bpm, seconds, first_s=0.3, start_s=0.0, sr=SR, accent=4):
+    x = np.zeros(int(seconds * sr))
+    rng = np.random.default_rng(3); burst = np.hanning(64) * rng.standard_normal(64)
+    k, t = 0, first_s
+    while t < seconds - 0.05:
+        if t >= start_s:
+            i = int(round(t * sr)); x[i:i + 64] += burst * (1.0 if k % accent == 0 else 0.5)
+        k += 1; t += 60.0 / bpm
+    return x
+
+
+class GridTests(unittest.TestCase):
+    def test_finds_tempo_and_phase_even_when_the_prior_is_a_few_percent_off(self):
+        x = clicks(148.15, 60, first_s=0.21)
+        g = ad.fit_grid(x, SR, bpm_prior=142.9)              # the tracker's median was this far off on a real song
+        self.assertAlmostEqual(60 / g["period"], 148.15, delta=0.08)
+        self.assertLess(abs(((g["offset"] - 0.21 + g["period"] / 2) % g["period"]) - g["period"] / 2), 0.008)
+
+    def test_does_not_jump_to_half_or_double_tempo(self):
+        g = ad.fit_grid(clicks(120.0, 40), SR, bpm_prior=121.0)
+        self.assertAlmostEqual(60 / g["period"], 120.0, delta=0.1)
+
+    def test_steady_region_stops_where_the_tempo_changes(self):
+        a, b = clicks(114.0, 120), clicks(100.0, 60)
+        x = np.concatenate([a, b])
+        g = ad.fit_grid(x, SR, bpm_prior=114.0)
+        t0, t1 = ad.steady_region(x, SR, g["period"], g["offset"])
+        self.assertLess(t0, 20)
+        self.assertTrue(100 <= t1 <= 135, t1)                 # ends near the change at 120 s, not at 180 s
+
+    def test_downbeat_phase_is_the_majority_vote(self):
+        per, off = 0.5, 0.1
+        downbeats = [off + per * (2 + 4 * k) for k in range(20)] + [off + per * 4 * k for k in range(6)]
+        self.assertEqual(ad.downbeat_phase(downbeats, per, off), 2)
+
+
+class SectionTests(unittest.TestCase):
+    def test_drop_is_the_longest_loud_run(self):
+        levels = [-30] * 10 + [-22] * 8 + [-13.4] * 24 + [-27] * 12 + [-14] * 4
+        self.assertEqual(ad.find_drop(levels), (18, 42))
+
+    def test_bed_window_is_the_quietest_stretch_that_is_not_silence(self):
+        levels = [-70] * 6 + [-30] * 20 + [-18] * 30 + [-12] * 20
+        start = ad.pick_bed(levels, need=16)
+        self.assertTrue(6 <= start <= 10, start)              # inside the quiet-but-audible part, not the silence
+
+    def test_bed_window_is_none_when_the_song_is_too_short(self):
+        self.assertIsNone(ad.pick_bed([-20] * 10, need=16))
+
+
+class KeyTests(unittest.TestCase):
+    def test_shift_that_lines_up_two_keys(self):
+        d_major = np.zeros(12); d_major[[2, 4, 6, 7, 9, 11, 1]] = [3, 1, 2, 1.5, 2.5, 1, 1]
+        cs_major = np.roll(d_major, -1)
+        self.assertEqual(ad.best_shift(d_major, cs_major), -1)   # D major down one semitone is C# major
+        self.assertEqual(ad.best_shift(cs_major, cs_major), 0)
+
+    def test_scale_of_a_minor_key_is_its_relative_major(self):
+        self.assertEqual(sorted(ad.scale_pcs(9, "minor")), sorted(ad.scale_pcs(0, "major")))
+
+    def test_tuned_sample_note_lands_in_the_requested_octave_range(self):
+        hz = ad.note_in_range(1, 60, 125)                       # C# between 60 and 125 Hz
+        self.assertAlmostEqual(hz, 69.30, delta=0.05)
+
+
+class VocalTests(unittest.TestCase):
+    def test_phrases_are_found_with_their_times_and_levels(self):
+        sr = 16000; x = np.zeros(sr * 20); t = np.arange(sr * 2) / sr
+        for start, amp in ((3.0, 0.2), (9.0, 0.5), (15.0, 0.3)):
+            x[int(start * sr): int(start * sr) + len(t)] = amp * np.sin(2 * np.pi * 330 * t)
+        ph = ad.find_phrases(x, sr)
+        self.assertEqual(len(ph), 3)
+        self.assertAlmostEqual(ph[1]["start"], 9.0, delta=0.05)
+        self.assertAlmostEqual(ph[1]["end"], 11.0, delta=0.05)
+        self.assertGreater(ph[1]["peak"], ph[0]["peak"])
+
+    def test_offset_is_measured_from_the_nearest_downbeat_with_pickups_negative(self):
+        per, off, phase = 0.5, 0.0, 0                           # bars start at 0, 2, 4 ... seconds
+        self.assertAlmostEqual(ad.phrase_offset_beats(4.25, per, off, phase), 0.5)    # half a beat after bar 2
+        self.assertAlmostEqual(ad.phrase_offset_beats(5.5, per, off, phase), -1.0)    # one beat before bar 3
+
+    def test_plan_puts_the_loudest_phrases_on_the_drops_and_never_overlaps(self):
+        phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0 + (4.0 if i == 7 else 0), "peak": p, "offset_beats": -0.5}
+                   for i, p in enumerate([0, 1, 0.5, 2, 6, 1, 0.2, 5, 1.5, 4, 0.3, 1])]
+        sections = ad.section_plan(drop_bars=24, outro_bars=12)
+        slots = ad.plan_vocals(phrases, sections, bar_s=2.0, beat_s=0.5, ratio=1.0)
+        drop_starts = {s["start"] for s in slots if any(sec["kind"] == "drop" and sec["bars"][0] <= s["at_bar"] < sec["bars"][1] for sec in sections)}
+        self.assertIn(40.0, drop_starts)                        # the loudest phrase is on a drop
+        placed = sorted((s["at_bar"] * 2.0 + s["offset_beats"] * 0.5, s["at_bar"] * 2.0 + s["offset_beats"] * 0.5 + (s["end"] - s["start"])) for s in slots)
+        for (a0, a1), (b0, b1) in zip(placed[:-1], placed[1:]):
+            self.assertLessEqual(a1 - b0, 0.5)
+        self.assertGreaterEqual(len(slots), 8)
+
+    def test_excluded_phrases_are_never_placed(self):
+        phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i), "offset_beats": 0.0} for i in range(12)]
+        slots = ad.plan_vocals(phrases, ad.section_plan(24, 12), bar_s=2.0, beat_s=0.5, ratio=1.0, exclude=[110.0, 20.2])
+        self.assertNotIn(110.0, [s["start"] for s in slots])
+        self.assertNotIn(20.0, [s["start"] for s in slots])
+
+
+class SectionPlanTests(unittest.TestCase):
+    def test_full_plan_matches_the_shape_that_was_built_by_hand(self):
+        s = ad.section_plan(drop_bars=24, outro_bars=12)
+        self.assertEqual([(x["name"], x["bars"]) for x in s], [
+            ("intro", [0, 8]), ("verse 1", [8, 24]), ("build 1", [24, 32]), ("drop 1", [32, 48]),
+            ("verse 2", [48, 64]), ("build 2", [64, 72]), ("drop 2", [72, 96]), ("outro", [96, 108])])
+
+    def test_short_drop_and_no_outro_still_gives_a_whole_plan(self):
+        s = ad.section_plan(drop_bars=11, outro_bars=0)
+        self.assertEqual([x["bars"] for x in s if x["kind"] == "drop"], [[32, 40], [64, 72]])
+        self.assertEqual(s[-1]["kind"], "drop")
+
+
+class EndToEndTests(unittest.TestCase):
+    """Three synthetic songs in, a rendered mix that passes its scorecard out, with no edits in between."""
+
+    def test_draft_renders_and_passes_the_scorecard(self):
+        sr = 48000
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            # drop song: 120 BPM, quiet 16 bars, loud 24 bars, quiet 12 bars, with a C major chord under it
+            bar = 2.0; n = int(52 * bar * sr); t = np.arange(n) / sr
+            lvl = np.concatenate([np.full(int(16 * bar * sr), 0.06), np.full(int(24 * bar * sr), 0.5), np.full(n - int(40 * bar * sr), 0.08)])
+            chord = sum(np.sin(2 * np.pi * f * t) for f in (130.81, 164.81, 196.00, 261.63)) / 4
+            drop = lvl * (0.6 * chord + 2.5 * clicks(120, 52 * bar, first_s=0.0, sr=sr)[:n])
+            sf.write(d / "drop.wav", np.stack([drop, drop], 1), sr)
+            # bed song: 100 BPM, soft C major pad with a light pulse, 3 minutes
+            nb = int(180 * sr); tb = np.arange(nb) / sr
+            bed = 0.08 * sum(np.sin(2 * np.pi * f * tb) for f in (130.81, 196.00, 329.63)) / 3 + 0.25 * clicks(100, 180, first_s=0.0, sr=sr)[:nb]
+            sf.write(d / "bed.wav", np.stack([bed, bed], 1), sr)
+            # vocal song: 110 BPM clicks plus a 'voice' (G4 bursts of varying loudness) every 6 seconds
+            nv = int(150 * sr); tv = np.arange(int(2.5 * sr)) / sr
+            voice = np.zeros(nv)
+            for i in range(22):
+                a = int((4 + 6.0 * i) * sr)
+                voice[a:a + len(tv)] = (0.15 + 0.03 * (i % 5)) * np.sin(2 * np.pi * 392.0 * tv) * np.hanning(len(tv)) ** 0.2
+            song = voice + 0.2 * clicks(110, 150, first_s=0.0, sr=sr)[:nv] + 0.05 * np.sin(2 * np.pi * 130.81 * np.arange(nv) / sr)
+            sf.write(d / "vocal_song.wav", np.stack([song, song], 1), sr)
+            sf.write(d / "vocal_stem.wav", np.stack([voice, voice], 1), sr)
+
+            def fake_tracker(path):                           # perfect beats: the tests above cover imperfect ones
+                bpm = {"drop": 120.0, "bed": 100.0, "vocal_song": 110.0}[Path(path).stem]
+                beats = np.arange(0, sf.info(path).duration - 0.1, 60 / bpm)
+                return beats.tolist(), beats[::4].tolist()
+
+            def fake_separator(path, tag, work):              # the synthetic drop has no vocal to remove
+                x, r = sf.read(path); z = np.zeros_like(x)
+                out = {}
+                for name, sig in (("other", x * 0.5), ("bass", x * 0.2), ("drums", x * 0.3), ("vocals", z)):
+                    out[name] = work / f"{tag}_{name}.wav"; sf.write(out[name], sig, r)
+                return out
+
+            spec = ad.draft(d / "vocal_song.wav", d / "bed.wav", d / "drop.wav", d / "out", vocal_stem=d / "vocal_stem.wav",
+                            tracker=fake_tracker, separator=fake_separator, kit=None)
+            self.assertAlmostEqual(spec["bpm"], 120.0, delta=0.2)   # the drop song sets the tempo
+            self.assertGreaterEqual(len(spec["vocal"]["slots"]), 8)
+            run_dir, card = automix.render(spec)
+            self.assertTrue(card["passed"], automix.scorecard.format_card(card))
+
+
+if __name__ == "__main__":
+    unittest.main()
