@@ -41,7 +41,7 @@ SR = 48000
 RB = Path.home() / "AppData/Local/dj-mix/tools/rubberband-4.0.0/rubberband-4.0.0-gpl-executable-windows/rubberband-r3.exe"
 LANES = ("vocals", "drums", "music", "bass")
 MIX_DEFAULTS = {
-    "vocal_over_bed_db": 2.0,     # vocal level relative to the backing's 150 Hz-8 kHz level under it
+    "vocal_over_bed_db": 8.0,     # vocal level relative to the backing's 150 Hz-8 kHz level under it (8-9 measured as balanced)
     "ride": 0.75,                 # how much of the backing's level changes the vocal follows (0-1)
     "hall_db": -11.0,             # vocal hall level relative to the dry vocal
     "hall_bus_db": -5.0,          # shared hall for percussion, ambience and throws
@@ -321,6 +321,8 @@ def render(spec, spec_path=None):
     kit = None
     if spec.get("kit"):
         kit_cfg = spec["kit"] if isinstance(spec["kit"], dict) else json.loads(Path(spec["kit"]).read_text())
+        for name, hz in spec.get("kit_tuning", {}).items():      # tuned samples follow the mix's key, so the spec sets the note
+            kit_cfg["samples"][name]["tune_hz"] = hz
         kit = Kit(kit_cfg)
     jit = lambda ms: int(rng.normal(0, ms / 1000 / 2) * SR) if ms else 0
     for p in spec.get("percussion", []):
