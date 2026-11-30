@@ -169,6 +169,28 @@ class SpeechTests(unittest.TestCase):
         for (a0, a1), (b0, b1) in zip(spans[:-1], spans[1:]):
             self.assertLessEqual(a1, b0 + 0.3)
 
+    def test_a_lone_short_burst_joins_the_line_it_leads_into(self):
+        # Real case: Deion Sanders, 32.6-33.3 s, was given a whole 8-bar build to itself. It is the start of
+        # the long closing line that follows 1.1 s later.
+        lines = ad.group_lines(self.PHRASES, max_s=6.4, long_s=14.0)   # 6.4 s = 3.3 bars at 124 BPM, as in the real run
+        self.assertEqual((lines[-1]["start"], lines[-1]["end"]), (32.6, 43.4))
+        self.assertTrue(all(l["end"] - l["start"] >= 1.5 for l in lines))
+
+    def test_speech_is_not_repeated_just_to_fill_a_build_or_the_outro(self):
+        sections = ad.section_plan(24, 12); sec = {s["name"]: s["bars"] for s in sections}
+        lines = ad.group_lines(self.PHRASES, max_s=6.4, long_s=14.0)   # 6.4 s = 3.3 bars at 124 BPM, as in the real run          # five lines and a finale
+        slots = ad.plan_speech(lines, sections, bar_s=2.0)
+        bars = [s["at_bar"] for s in slots]
+        self.assertNotIn(sec["build 1"][0], bars)        # the lines ran out in verse 1: the first build stays instrumental
+        self.assertFalse(any(b >= sec["outro"][0] for b in bars))
+        self.assertEqual(sum(1 for s in slots if s["start"] == 32.6), 1)      # the finale is said once
+
+    def test_vocal_speed_is_left_alone_when_matching_tempo_would_distort_it(self):
+        self.assertEqual(ad.vocal_ratio(0.4839, 0.6714), (1.0, False))        # real case: 89 BPM ballad, 124 BPM mix: x0.72
+        r, locked = ad.vocal_ratio(0.4512, 0.4050)                            # Holocene into the M83 mix: x1.11 is fine
+        self.assertTrue(locked)
+        self.assertAlmostEqual(r, 1.114, places=3)
+
     def test_with_speech_the_singing_is_kept_to_the_drops(self):
         phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i % 5), "offset_beats": 0.0} for i in range(12)]
         sections = ad.section_plan(24, 12)

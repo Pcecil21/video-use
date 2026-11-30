@@ -235,9 +235,10 @@ def phrase_offset_beats(t, period, offset, phase, beats_per_bar=4):
     return float(pos if pos < beats_per_bar / 2 else pos - beats_per_bar)
 
 
-def group_lines(phrases, max_s):
+def group_lines(phrases, max_s, long_s=None):
     """Join a speaker's short bursts into lines no longer than `max_s`, keeping the pauses between them exactly
-    as spoken. A single burst longer than `max_s` stays whole."""
+    as spoken. A single burst longer than `max_s` stays whole. A line under 1.5 s on its own is a lead-in or a
+    tag, so it joins the line after it (or before it) when the result is no longer than `long_s`."""
     lines = []
     for p in phrases:
         if p["end"] - p["start"] < 0.3 or p["peak"] < -12.0:         # clicks, breaths and bleed
@@ -246,7 +247,31 @@ def group_lines(phrases, max_s):
             lines[-1]["end"] = p["end"]; lines[-1]["peak"] = max(lines[-1]["peak"], p["peak"])
         else:
             lines.append({"start": p["start"], "end": p["end"], "peak": p["peak"]})
-    return lines
+    if long_s is None:
+        return lines
+    out, i = [], 0
+    while i < len(lines):
+        cur = dict(lines[i])
+        if cur["end"] - cur["start"] < 1.5:
+            nxt = lines[i + 1] if i + 1 < len(lines) else None
+            if nxt and nxt["start"] - cur["end"] < 2.0 and nxt["end"] - cur["start"] <= long_s:
+                cur["end"] = nxt["end"]; cur["peak"] = max(cur["peak"], nxt["peak"]); i += 1
+            elif out and cur["start"] - out[-1]["end"] < 2.0 and cur["end"] - out[-1]["start"] <= long_s:
+                out[-1]["end"] = cur["end"]; i += 1
+                continue
+            else:
+                i += 1
+                continue                                             # an isolated blip: not a line
+        out.append(cur); i += 1
+    return out
+
+
+def vocal_ratio(mix_beat, vocal_beat, limit=0.15):
+    """(time ratio, beat-locked?) for the sung vocal. Within +-15% the vocal is stretched to the mix tempo and
+    locked to its bars. Beyond that it is left at its own speed: a ballad sped up 28% sounds wrong, while a held
+    sung line that floats over the beat is a normal sound."""
+    r = mix_beat / vocal_beat
+    return (r, True) if abs(r - 1) <= limit else (1.0, False)
 
 
 def plan_speech(lines, sections, bar_s, exclude=()):
@@ -272,15 +297,18 @@ def plan_speech(lines, sections, bar_s, exclude=()):
         line = queue[i % len(queue)]; i += 1                         # when the speech runs out, it starts again
         return line
 
+    fresh = lambda: i < len(queue)                                   # is there a line that has not been said yet?
     put(4, nxt())
     for k in range(4):
         put(sec["verse 1"][0] + 4 * k, nxt())
-    put(sec["build 1"][0], nxt())
+    if fresh():                                                      # builds and outro are not padded with repeats
+        put(sec["build 1"][0], nxt())
     for k in range(4):
-        put(sec["verse 2"][0] + 4 * k, nxt())
-    put(sec["build 2"][0], finale or nxt())
-    if "outro" in sec:
-        put(sec["outro"][0] + 1, finale or nxt())
+        put(sec["verse 2"][0] + 4 * k, nxt())                        # verse 2 does repeat: a speech's lines bear it
+    if finale or fresh():
+        put(sec["build 2"][0], finale or nxt())
+    if "outro" in sec and fresh():
+        put(sec["outro"][0] + 1, nxt())
     return slots
 
 
@@ -489,12 +517,15 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     phrases = find_phrases(vx.mean(1), vsr)
     for p in phrases:
         p["offset_beats"] = phrase_offset_beats(p["start"], v["period"], v["offset"], v["downbeat_index"])
-    ratio = beat / v["period"]
+    ratio, locked = vocal_ratio(beat, v["period"])
+    if not locked:                                        # too far from the mix tempo: keep the singer's own speed,
+        for p in phrases:                                 # and start each line on the bar line
+            p["offset_beats"] = 0.0
     slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude, hooks_only=speech is not None)
     speech_slots = []
     if speech is not None:                                # a spoken voice: grouped into lines, placed unstretched
         sx, ssr = librosa.load(speech, sr=16000, mono=True)
-        speech_slots = plan_speech(group_lines(find_phrases(sx, ssr), max_s=3.3 * bar_s), sections, bar_s, exclude_speech)
+        speech_slots = plan_speech(group_lines(find_phrases(sx, ssr), max_s=3.3 * bar_s, long_s=7.2 * bar_s), sections, bar_s, exclude_speech)
         if not speech_slots:
             raise ValueError(f"{Path(speech).name}: no spoken lines found")
     if len(slots) < (2 if speech is not None else 4):
@@ -522,7 +553,7 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
         "scale_pcs": scale_pcs(v["tonic"], v["mode"]),
         "sections": sections,
         "sources": {
-            "vox": {"file": str(vocal_stem), "mono": True, "beat_s": v["period"], "offset_s": v["offset"]},
+            "vox": {"file": str(vocal_stem), "mono": True, **({"beat_s": v["period"], "offset_s": v["offset"]} if locked else {})},
             "bed": {"file": str(bed), **grid(b), "pitch_st": bed_st, "excerpt": [round(bed_t0, 2), round(bed_t1, 2)], "gain_db": -3.0,
                     "check_grid": b["steady_s"]},
             "drop_other": {"file": str(ds["other"]), **grid(d), "pitch_st": drop_st, "gain_db": -3.0},
@@ -540,7 +571,7 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
                      "mix.ride": [0.35, 1.0], "mix.hall_rt_s": [2.2, 5.4]},
         "notes": {"drafted_from": {"vocal": str(vocal), "bed": str(bed), "drop": str(drop)},
                   "vocal_key": v["key"], "drop_shift_st": drop_st, "bed_shift_st": bed_st,
-                  "drop_bars": [da, db_], "bed_from_bar": bk, "vocal_stretch": round(ratio, 4), "bed_stretch": round(beat / b["period"], 4)},
+                  "drop_bars": [da, db_], "bed_from_bar": bk, "vocal_stretch": round(ratio, 4), "vocal_beat_locked": locked, "bed_stretch": round(beat / b["period"], 4)},
     }
     if speech is not None:
         spec["sources"]["speech"] = {"file": str(speech), "mono": True}
@@ -575,7 +606,8 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
 def describe(spec):
     """A short readable account of what draft decided, including the phrase list to check by ear for lyrics."""
     n = spec["notes"]
-    lines = [f"tempo {spec['bpm']:.2f} BPM (from the drop song); vocal song key {n['vocal_key']}",
+    lines = [f"tempo {spec['bpm']:.2f} BPM (from the drop song); vocal song key {n['vocal_key']}"
+             + ("" if n.get("vocal_beat_locked", True) else "; the vocal's tempo is too far from the mix, so it is left at its own speed"),
              f"vocal stretched x{n['vocal_stretch']}, bed x{n['bed_stretch']}; bed shifted {n['bed_shift_st']:+} st, drop {n['drop_shift_st']:+} st",
              f"drop = bars {n['drop_bars'][0]}-{n['drop_bars'][1]} of the drop song; bed starts at its bar {n['bed_from_bar']}",
              "sections: " + " | ".join(f"{s['name']} {s['bars'][0]}-{s['bars'][1]}" for s in spec["sections"]),
