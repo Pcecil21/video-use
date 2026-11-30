@@ -101,6 +101,22 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(names["true peak (dBFS)"]["pass"])
         self.assertTrue(names["beat offset in drop (ms)"]["pass"])
 
+    def test_speech_is_placed_on_its_bar_and_reported_with_the_vocal(self):
+        d = Path(self.tmp.name)
+        sf.write(d / "talk.wav", tone_bursts(20, starts=[2.0], length_s=1.5), SR, subtype="FLOAT")
+        spec = json.loads(json.dumps(self.spec)); spec["mix"]["hall_db"] = -18.0
+        spec["sources"]["talk"] = {"file": str(d / "talk.wav"), "mono": True}
+        spec["speech"] = {"source": "talk", "slots": [{"at_bar": 3, "start": 2.0, "end": 3.5}]}
+        run_dir, card = automix.render(spec)
+        info = json.loads((run_dir / "render_info.json").read_text())
+        talk = [p for p in info["placed"] if p.get("kind") == "speech"]
+        self.assertEqual(len(talk), 1)
+        self.assertAlmostEqual(talk[0]["start_s"], 3 * 4 * BEAT - 0.10, delta=0.02)      # bar 3, minus its lead-in pad
+        vox, sr = sf.read(run_dir / "lane-vocals.wav")
+        seg = np.abs(vox[int(6.1 * sr): int(7.3 * sr)]).mean()                            # bar 3 = 6.0 s: nothing sung there
+        quiet = np.abs(vox[int(14.5 * sr): int(15.5 * sr)]).mean()
+        self.assertGreater(seg, 5 * quiet)
+
     def test_a_failing_listening_scorer_cannot_lose_the_render(self):
         # Real case: the scorer crashed the process after the mix was written and before the run was logged.
         import sys

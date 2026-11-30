@@ -235,7 +235,56 @@ def phrase_offset_beats(t, period, offset, phase, beats_per_bar=4):
     return float(pos if pos < beats_per_bar / 2 else pos - beats_per_bar)
 
 
-def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=()):
+def group_lines(phrases, max_s):
+    """Join a speaker's short bursts into lines no longer than `max_s`, keeping the pauses between them exactly
+    as spoken. A single burst longer than `max_s` stays whole."""
+    lines = []
+    for p in phrases:
+        if p["end"] - p["start"] < 0.3 or p["peak"] < -12.0:         # clicks, breaths and bleed
+            continue
+        if lines and p["end"] - lines[-1]["start"] <= max_s:
+            lines[-1]["end"] = p["end"]; lines[-1]["peak"] = max(lines[-1]["peak"], p["peak"])
+        else:
+            lines.append({"start": p["start"], "end": p["end"], "peak": p["peak"]})
+    return lines
+
+
+def plan_speech(lines, sections, bar_s, exclude=()):
+    """Put spoken lines on bars: one in the intro, four per verse, one per build, one in the outro, in the order
+    they were spoken, starting on the bar line. A long last line (a speech usually ends on its point) is kept
+    for the build into the final drop. Nothing is spoken on a drop: the sung hook has those."""
+    ok = [l for l in lines if not any(abs(l["start"] - e) < 0.5 for e in exclude)]
+    if not ok:
+        return []
+    sec = {s["name"]: s["bars"] for s in sections}
+    fits = lambda l, bars: l["end"] - l["start"] <= bars * bar_s - 0.3
+    finale = ok[-1] if not fits(ok[-1], 3.5) and fits(ok[-1], 7.5) else None
+    queue = [l for l in ok if l is not finale and fits(l, 3.5)]
+    if not queue:
+        queue = [l for l in ok if l is not finale]
+    slots, i = [], 0
+
+    def put(bar, line):
+        slots.append({"at_bar": int(bar), "start": line["start"], "end": line["end"], "offset_beats": 0.0})
+
+    def nxt():
+        nonlocal i
+        line = queue[i % len(queue)]; i += 1                         # when the speech runs out, it starts again
+        return line
+
+    put(4, nxt())
+    for k in range(4):
+        put(sec["verse 1"][0] + 4 * k, nxt())
+    put(sec["build 1"][0], nxt())
+    for k in range(4):
+        put(sec["verse 2"][0] + 4 * k, nxt())
+    put(sec["build 2"][0], finale or nxt())
+    if "outro" in sec:
+        put(sec["outro"][0] + 1, finale or nxt())
+    return slots
+
+
+def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=(), hooks_only=False):
     """Choose which phrase goes on which bar. Loudest three phrases are the hooks (drops); the phrase sung just
     before each hook leads into it (builds); the remaining phrases fill the verses in the order they were sung.
     Every placement is checked against the one before it so no two overlap."""
@@ -272,6 +321,11 @@ def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=()):
                 pass
 
     hook = lambda i: hooks[i % len(hooks)] if hooks else None
+    if hooks_only:                                        # a spoken voice has the verses and builds
+        for name, first in (("drop 1", 0), ("drop 2", 2)):
+            for k in range((sec[name][1] - sec[name][0]) // 8):
+                place(sec[name][0] + 8 * k, hook(k + first))
+        return slots
     verse("verse 1", 3)
     place(sec["build 1"][0], leads.get(hook(0)["start"]) if hooks else None)
     for k in range((sec["drop 1"][1] - sec["drop 1"][0]) // 8):
@@ -385,7 +439,8 @@ def _bar_time(an, k):
 
 
 # ------------------------------------------------------------------ the draft
-def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_track, separator=separate, kit=DEFAULT_KIT, log=print):
+def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_track, separator=separate, kit=DEFAULT_KIT, log=print,
+          speech=None, exclude_speech=()):
     """Analyze three songs and return an automix spec (also written to <out_dir>/spec.json)."""
     out_dir = Path(out_dir); work = out_dir / "draft"; work.mkdir(parents=True, exist_ok=True)
     log("analyzing drop song ..."); d = analyze(drop, work, tracker)
@@ -435,8 +490,14 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     for p in phrases:
         p["offset_beats"] = phrase_offset_beats(p["start"], v["period"], v["offset"], v["downbeat_index"])
     ratio = beat / v["period"]
-    slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude)
-    if len(slots) < 4:
+    slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude, hooks_only=speech is not None)
+    speech_slots = []
+    if speech is not None:                                # a spoken voice: grouped into lines, placed unstretched
+        sx, ssr = librosa.load(speech, sr=16000, mono=True)
+        speech_slots = plan_speech(group_lines(find_phrases(sx, ssr), max_s=3.3 * bar_s), sections, bar_s, exclude_speech)
+        if not speech_slots:
+            raise ValueError(f"{Path(speech).name}: no spoken lines found")
+    if len(slots) < (2 if speech is not None else 4):
         raise ValueError(f"only {len(slots)} vocal phrases could be placed; the vocal stem may be empty or too continuous to split")
 
     # --- beds
@@ -481,6 +542,10 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
                   "vocal_key": v["key"], "drop_shift_st": drop_st, "bed_shift_st": bed_st,
                   "drop_bars": [da, db_], "bed_from_bar": bk, "vocal_stretch": round(ratio, 4), "bed_stretch": round(beat / b["period"], 4)},
     }
+    if speech is not None:
+        spec["sources"]["speech"] = {"file": str(speech), "mono": True}
+        spec["speech"] = {"source": "speech", "slots": speech_slots}
+        spec["notes"]["drafted_from"]["speech"] = str(speech)
     if kit is not None:
         verses = [sec["verse 1"], sec["verse 2"]]; drops = [sec["drop 1"], sec["drop 2"]]
         sixteenths = lambda ov: [[bt + o, vel] for bt in range(4) for o, vel in ov]
@@ -517,4 +582,7 @@ def describe(spec):
              "vocal phrases placed (mix bar <- time in the vocal song). Draft cannot read lyrics: check these, and"
              " re-run with --skip <time> for any line you do not want:"]
     lines += [f"   bar {s['at_bar']:3d} <- {s['start']:7.2f}-{s['end']:7.2f} s" for s in spec["vocal"]["slots"]]
+    if spec.get("speech"):
+        lines.append("spoken lines placed (mix bar <- time in the speech file); --skip-speech <time> leaves one out:")
+        lines += [f"   bar {s['at_bar']:3d} <- {s['start']:7.2f}-{s['end']:7.2f} s" for s in spec["speech"]["slots"]]
     return "\n".join(lines)

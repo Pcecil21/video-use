@@ -139,6 +139,45 @@ class VocalTests(unittest.TestCase):
         self.assertNotIn(20.0, [s["start"] for s in slots])
 
 
+class SpeechTests(unittest.TestCase):
+    """Spoken word (a motivational speech) as a second voice: it talks in the verses and builds, the sung hook
+    keeps the drops, and the two never overlap."""
+
+    PHRASES = [{"start": s, "end": e, "peak": 2.0} for s, e in
+               ((0.4, 1.3), (2.8, 3.2), (4.6, 5.8), (7.7, 8.4), (8.9, 9.9), (12.5, 12.9), (13.5, 14.2), (15.7, 17.1),
+                (18.7, 20.4), (22.1, 22.9), (24.1, 25.7), (26.6, 27.4), (29.8, 30.3), (32.6, 33.3), (34.4, 43.4))]
+
+    def test_short_bursts_are_grouped_into_lines_that_keep_their_pauses(self):
+        lines = ad.group_lines(self.PHRASES, max_s=6.0)
+        self.assertEqual((lines[0]["start"], lines[0]["end"]), (0.4, 5.8))       # three bursts, one line, pauses intact
+        self.assertTrue(all(l["end"] - l["start"] <= 6.0 for l in lines[:-1]))
+        self.assertEqual((lines[-1]["start"], lines[-1]["end"]), (34.4, 43.4))   # one long burst stays whole
+        covered = sum(1 for p in self.PHRASES if any(l["start"] <= p["start"] < l["end"] for l in lines))
+        self.assertEqual(covered, len(self.PHRASES))
+
+    def test_speech_fills_verses_in_order_and_the_long_last_line_leads_into_the_final_drop(self):
+        sections = ad.section_plan(24, 12); sec = {s["name"]: s["bars"] for s in sections}
+        lines = ad.group_lines(self.PHRASES, max_s=6.0)
+        slots = ad.plan_speech(lines, sections, bar_s=2.0)
+        by_bar = {s["at_bar"]: s["start"] for s in slots}
+        self.assertEqual(by_bar[sec["build 2"][0]], 34.4)                          # the 9 s line gets the 8-bar build
+        verse1 = [by_bar[b] for b in sorted(by_bar) if sec["verse 1"][0] <= b < sec["verse 1"][1]]
+        self.assertEqual(verse1, sorted(verse1))                                   # spoken order kept
+        on_drop = [s for s in slots for d in ("drop 1", "drop 2") if sec[d][0] <= s["at_bar"] < sec[d][1]]
+        self.assertEqual(on_drop, [])                                              # never on a drop
+        spans = sorted((s["at_bar"] * 2.0, s["at_bar"] * 2.0 + s["end"] - s["start"]) for s in slots)
+        for (a0, a1), (b0, b1) in zip(spans[:-1], spans[1:]):
+            self.assertLessEqual(a1, b0 + 0.3)
+
+    def test_with_speech_the_singing_is_kept_to_the_drops(self):
+        phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i % 5), "offset_beats": 0.0} for i in range(12)]
+        sections = ad.section_plan(24, 12)
+        slots = ad.plan_vocals(phrases, sections, bar_s=2.0, beat_s=0.5, ratio=1.0, hooks_only=True)
+        drops = [s["bars"] for s in sections if s["kind"] == "drop"]
+        self.assertTrue(slots)
+        self.assertTrue(all(any(a <= s["at_bar"] < z for a, z in drops) for s in slots))
+
+
 class SectionPlanTests(unittest.TestCase):
     def test_full_plan_matches_the_shape_that_was_built_by_hand(self):
         s = ad.section_plan(drop_bars=24, outro_bars=12)

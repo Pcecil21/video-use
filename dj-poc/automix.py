@@ -10,7 +10,7 @@ effects are added from a sample kit, and the mix settings. `render(spec)`:
      <out_dir>/ratings.jsonl so it can be rated and used as the base for the next variant.
 
 Command line:
-  python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--render]
+  python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--speech <file>] [--skip-speech <s,...>] [--render]
   python automix.py render  <spec.json> [--no-listen]
   python automix.py score   <run folder>
   python automix.py listen  <out_dir> <run id>
@@ -317,7 +317,7 @@ def render(spec, spec_path=None, listen=False):
         # offset_beats: where the phrase's first sound sits relative to the bar's downbeat (negative = pickup)
         pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(vcfg["pad_before_s"] * vsrc.ratio * SR)
         add(lead, clip, pos)
-        placed.append({"bar": slot["at_bar"], "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
+        placed.append({"bar": slot["at_bar"], "kind": "vocal", "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
 
     # --- percussion, effects, ambience from the kit
     perc = np.zeros((N, 2)); perc_rev = np.zeros((N, 2)); amb = np.zeros((N, 2)); fx = {name: np.zeros((N, 2)) for name in LANES}
@@ -374,6 +374,26 @@ def render(spec, spec_path=None, listen=False):
     ref = max(ref, -60.0)
     lead = lead * db2lin((ref + mix_cfg["vocal_over_bed_db"] - rms_db(lead[active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
 
+    # --- speech (optional): a spoken voice placed line by line, never stretched or pitched. It is levelled
+    #     against the backing the same way as the singing, a little louder because speech has to be understood.
+    talk = np.zeros(N)
+    if spec.get("speech"):
+        scfg = {"pad_before_s": 0.10, "pad_after_s": 0.35, "highpass_hz": 110, "comp_ratio": 3.0, "over_bed_db": 11.0, **spec["speech"]}
+        ssrc = sources[scfg["source"]]
+        sp = ssrc.audio if ssrc.audio.ndim == 1 else ssrc.audio.mean(1)
+        for sos in (butter("highpass", scfg["highpass_hz"]), biquad("peak", 250, 1.0, -2.0), biquad("peak", 3500, 1.0, 2.5)):
+            sp = signal.sosfilt(sos, sp)
+        e = env_db(sp, 5, 120)
+        sp = sp * db2lin(-np.clip(e - np.percentile(e[e > e.max() - 40], 50), 0, None) * (1 - 1 / scfg["comp_ratio"]))
+        for slot in scfg["slots"]:
+            a = ssrc.at(slot["start"] - scfg["pad_before_s"]); b = ssrc.at(slot["end"] + scfg["pad_after_s"])
+            clip = edges(sp[max(a, 0):b], 0.03, 0.2)
+            pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(scfg["pad_before_s"] * ssrc.ratio * SR)
+            add(talk, clip, pos)
+            placed.append({"bar": slot["at_bar"], "kind": "speech", "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
+        te = env_db(talk, 5, 200); t_active = te > te.max() - 30
+        talk = talk * db2lin((ref + scfg["over_bed_db"] - rms_db(talk[t_active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
+
     # --- space: one long dark hall + beat-synced echo with throws on phrase ends
     rt = mix_cfg["hall_rt_s"]; ir_len = int((rt + 0.7) * SR); ti = np.arange(ir_len) / SR
     lo = signal.sosfilt(butter("bandpass", [250, 2200]), rng.standard_normal((ir_len, 2)), axis=0) * np.exp(-6.91 * ti / rt)[:, None]
@@ -388,7 +408,7 @@ def render(spec, spec_path=None, listen=False):
     for p in placed:                                # the last 0.45 s of every phrase is thrown into the echo
         i1 = int(p["end_s"] * SR) - int(0.25 * SR); send[max(i1 - int(0.45 * SR), 0):i1] = 1.0
     send = signal.sosfiltfilt(butter("lowpass", 20, 1), send)
-    dl_in = signal.sosfilt(butter("bandpass", [400, 3000]), lead * send)
+    dl_in = signal.sosfilt(butter("bandpass", [400, 3000]), (lead + talk) * send)
     q = int(round(mix_cfg["delay_beats"] * beat * SR)); dly = np.zeros((N, 2))
     for tap in range(1, 8):
         g = mix_cfg["delay_feedback"] ** (tap - 1)
@@ -397,7 +417,7 @@ def render(spec, spec_path=None, listen=False):
         dly[tap * q:, tap % 2] += g * dl_in[: N - tap * q]
         dly[tap * q:, (tap + 1) % 2] += 0.3 * g * dl_in[: N - tap * q]
     dly = signal.sosfilt(butter("lowpass", 3500), dly, axis=0) * db2lin(mix_cfg["delay_db"])
-    vwet = reverb(lead + 0.6 * dly.mean(1))
+    vwet = reverb(lead + 0.45 * talk + 0.6 * dly.mean(1))      # speech gets less hall so the words stay clear
     vwet *= db2lin(rms_db(lead[active]) + mix_cfg["hall_db"] - rms_db(reverb(lead)[active]))
     throw = np.zeros((N, 2))
     for end in spec.get("hall_throws", []):         # last bar before `end` rings into the hall
@@ -408,7 +428,8 @@ def render(spec, spec_path=None, listen=False):
 
     # --- lanes, bus glue, soft clip, loudness, limiter
     tail = np.clip((N - np.arange(N)) / (min(3.0, spec.get("tail_s", 6.0) / 2) * SR), 0, 1)[:, None]
-    out = {"vocals": (np.stack([lead, lead], 1) + vwet + dly + fx["vocals"]) * tail,
+    voice = lead + talk
+    out = {"vocals": (np.stack([voice, voice], 1) + vwet + dly + fx["vocals"]) * tail,
            "drums": (lanes["drums"] + perc + fx["drums"]) * tail,
            "music": (lanes["music"] + fx["music"] + amb + mwet) * tail,
            "bass": (lanes["bass"] + fx["bass"]) * tail}
@@ -500,7 +521,9 @@ def main(argv):
             print("usage: automix.py draft <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,s,...>] [--render]")
             return 2
         skip = [float(x) for x in opt("--skip").split(",")] if opt("--skip") else []
-        spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip)
+        skip_speech = [float(x) for x in opt("--skip-speech").split(",")] if opt("--skip-speech") else []
+        spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
+                                   speech=opt("--speech"), exclude_speech=skip_speech)
         print(automix_draft.describe(spec)); print("wrote", Path(opt("--out")) / "spec.json")
         if "--render" not in argv:
             return 0
