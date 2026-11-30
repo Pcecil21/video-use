@@ -451,23 +451,35 @@ def render(spec, spec_path=None, listen=False):
     (run_dir / "render_info.json").write_text(json.dumps({"id": run_id, "beat_s": beat, "bar_s": bar, "placed": placed,
                                                           "sections": sections, "preflight": preflight, "gain_db": round(float(gain), 2)}, indent=1))
     card = scorecard.score_run(run_dir)
-    heard = _listen(run_dir) if listen else None
-    ratings.record_run(out_dir / "ratings.jsonl", spec, card["passed"], change=spec.get("notes"), listen=heard)
+    # Log the run before anything optional happens, so a render is never lost to a later failure.
+    log = out_dir / "ratings.jsonl"
+    ratings.record_run(log, spec, card["passed"], change=spec.get("notes"))
+    if listen:
+        heard = _listen(run_dir)
+        if heard:
+            ratings.record_run(log, spec, card["passed"], change=spec.get("notes"), listen=heard)
     return run_dir, card
 
 
+LISTEN_CMD = [sys.executable, str(Path(__file__).with_name("automix_listen.py")), "--run"]
+
+
 def _listen(run_dir):
-    """Local listening scores for a run (advisory only), or None when the scorer is not installed."""
+    """Local listening scores for a run (advisory only), or None if the scorer is missing or fails.
+
+    It runs in its own process: the model once took the whole render process down with it (out of memory,
+    no error message), and a scorer that is only advisory must never be able to lose a render."""
     try:
-        import automix_listen
-    except ImportError:
+        done = subprocess.run(LISTEN_CMD + [str(run_dir)], capture_output=True, text=True, timeout=900)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print(f"listening scorer skipped: {e}")
         return None
-    try:
-        r = automix_listen.score_run(run_dir)
-    except ImportError:
-        print("listening scorer not installed (audiobox-aesthetics); skipped")
+    out = Path(run_dir) / "listen.json"
+    if done.returncode != 0 or not out.exists():
+        print(f"listening scorer skipped (exit {done.returncode}): {done.stderr.strip().splitlines()[-1] if done.stderr.strip() else 'no output'}")
         return None
-    return {k: round(r[k], 2) for k in automix_listen.AXES}
+    r = json.loads(out.read_text())
+    return {k: round(r[k], 2) for k in ("PQ", "PC", "CE", "CU")}
 
 
 # ------------------------------------------------------------------ command line

@@ -70,9 +70,15 @@ class SectionTests(unittest.TestCase):
 class KeyTests(unittest.TestCase):
     def test_shift_that_lines_up_two_keys(self):
         d_major = np.zeros(12); d_major[[2, 4, 6, 7, 9, 11, 1]] = [3, 1, 2, 1.5, 2.5, 1, 1]
-        cs_major = np.roll(d_major, -1)
-        self.assertEqual(ad.best_shift(d_major, cs_major), -1)   # D major down one semitone is C# major
-        self.assertEqual(ad.best_shift(cs_major, cs_major), 0)
+        cs_scale = ad.scale_pcs(1, "major")
+        self.assertEqual(ad.best_shift(d_major, cs_scale), -1)   # D major down one semitone is C# major
+        self.assertEqual(ad.best_shift(np.roll(d_major, -1), cs_scale), 0)
+
+    def test_shift_ignores_which_scale_degrees_a_song_leans_on(self):
+        # Real case: M83 "Outro" (D major, heavy on D and A) against Holocene (C# major, heavy on G#). Matching
+        # the loudest notes to each other gave -6; the keys are one semitone apart.
+        m83 = np.array([0.3, 0.5, 3.0, 0.2, 1.2, 0.2, 1.6, 1.4, 0.3, 2.6, 0.2, 1.0])
+        self.assertEqual(ad.best_shift(m83, ad.scale_pcs(1, "major")), -1)
 
     def test_scale_of_a_minor_key_is_its_relative_major(self):
         self.assertEqual(sorted(ad.scale_pcs(9, "minor")), sorted(ad.scale_pcs(0, "major")))
@@ -109,6 +115,22 @@ class VocalTests(unittest.TestCase):
         for (a0, a1), (b0, b1) in zip(placed[:-1], placed[1:]):
             self.assertLessEqual(a1 - b0, 0.5)
         self.assertGreaterEqual(len(slots), 8)
+
+    def test_fragments_are_not_placed_as_lines(self):
+        # Real case: a 0.5 s breath at -16 dB and a blip at -24 dB were put on bars as if they were phrases.
+        phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": 2.0, "offset_beats": 0.0} for i in range(10)]
+        phrases += [{"start": 101.0, "end": 101.5, "peak": 1.0, "offset_beats": 0.0},     # too short
+                    {"start": 105.0, "end": 108.0, "peak": -16.0, "offset_beats": 0.0}]   # too quiet
+        slots = ad.plan_vocals(phrases, ad.section_plan(24, 12), bar_s=2.0, beat_s=0.5, ratio=1.0)
+        self.assertFalse({101.0, 105.0} & {s["start"] for s in slots})
+
+    def test_each_build_leads_into_the_phrase_that_opens_its_drop(self):
+        phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": p, "offset_beats": 0.0}
+                   for i, p in enumerate([0, 0, 0, 0, 9, 0, 0, 8, 0, 0, 7, 0])]      # hooks at 40, 70, 100
+        sec = {s["name"]: s["bars"] for s in ad.section_plan(24, 12)}
+        by_bar = {s["at_bar"]: s["start"] for s in ad.plan_vocals(phrases, ad.section_plan(24, 12), bar_s=2.0, beat_s=0.5, ratio=1.0)}
+        for build, drop in (("build 1", "drop 1"), ("build 2", "drop 2")):
+            self.assertEqual(by_bar[sec[build][0]], by_bar[sec[drop][0]] - 10.0)   # the phrase sung just before that hook
 
     def test_excluded_phrases_are_never_placed(self):
         phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i), "offset_beats": 0.0} for i in range(12)]

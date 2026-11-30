@@ -114,5 +114,8 @@ def format_scores(r):
 
 
 if __name__ == "__main__":
-    for f in sys.argv[1:]:
-        print(f); print(format_scores(aesthetics(f)))
+    if sys.argv[1:2] == ["--run"]:                      # used by automix.render: score one run folder, write listen.json
+        score_run(sys.argv[2])
+    else:
+        for f in sys.argv[1:]:
+            print(f); print(format_scores(aesthetics(f)))

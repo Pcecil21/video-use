@@ -166,14 +166,16 @@ def section_plan(drop_bars, outro_bars):
 
 
 # ------------------------------------------------------------------ key
-def best_shift(src_chroma, ref_chroma):
-    """Semitones (-6..+6) to shift `src` so its harmony lines up best with `ref`; the smallest shift wins ties."""
-    best = (-2.0, 0)
-    for s in sorted(range(-6, 7), key=abs):
-        c = float(np.corrcoef(np.roll(src_chroma, s), ref_chroma)[0, 1])
-        if c > best[0] + 1e-9:
-            best = (c, s)
-    return best[1]
+def best_shift(src_chroma, scale):
+    """Semitones (-6..+6) to shift a song so as much of its harmony as possible falls inside `scale`.
+
+    Scale membership is used, not a note-for-note match of the two songs' loudest notes: two songs in the same
+    key often lean on different degrees, and matching those gave a 6-semitone shift where 1 was right. Shifts
+    within 0.02 of the best share count as ties, and the smallest shift wins a tie."""
+    c = np.asarray(src_chroma, dtype=float)
+    share = {s: float(np.roll(c, s)[list(scale)].sum() / c.sum()) for s in range(-6, 7)}
+    top = max(share.values())
+    return min((s for s in share if share[s] >= top - 0.02), key=abs)
 
 
 def scale_pcs(tonic, mode):
@@ -237,7 +239,9 @@ def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=()):
     """Choose which phrase goes on which bar. Loudest three phrases are the hooks (drops); the phrase sung just
     before each hook leads into it (builds); the remaining phrases fill the verses in the order they were sung.
     Every placement is checked against the one before it so no two overlap."""
-    ok = [p for p in phrases if not any(abs(p["start"] - e) < 0.5 for e in exclude)]
+    # a line is at least 1.5 s long and within 12 dB of the stem's loud level; shorter or quieter bits are breaths and bleed
+    ok = [p for p in phrases if not any(abs(p["start"] - e) < 0.5 for e in exclude)
+          and p["end"] - p["start"] >= 1.5 and p["peak"] > -12.0]
     dur = lambda p: (p["end"] - p["start"]) * ratio
     hooks = sorted([p for p in ok if dur(p) <= 7.4 * bar_s], key=lambda p: -p["peak"])[:3]
     hook_starts = {p["start"] for p in hooks}
@@ -273,7 +277,7 @@ def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=()):
     for k in range((sec["drop 1"][1] - sec["drop 1"][0]) // 8):
         place(sec["drop 1"][0] + 8 * k, hook(k))
     verse("verse 2", 4)
-    place(sec["build 2"][0], leads.get(hook(1)["start"]) if hooks else None)
+    place(sec["build 2"][0], leads.get(hook(2)["start"]) if hooks else None)   # drop 2 opens with hook 2
     for k in range((sec["drop 2"][1] - sec["drop 2"][0]) // 8):
         place(sec["drop 2"][0] + 8 * k, hook(k + 2))
     if "outro" in sec and pool:
@@ -417,7 +421,7 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
 
     # --- key and tuning: vocal is the reference and is never pitched
     def shift(an):
-        st = best_shift(np.array(an["chroma"]), np.array(v["chroma"]))
+        st = best_shift(np.array(an["chroma"]), scale_pcs(v["tonic"], v["mode"]))
         cents = v["tuning_cents"] - an["tuning_cents"]
         return round(st + (cents / 100 if abs(cents) > 8 else 0.0), 2)
     drop_st, bed_st = shift(d), shift(b)

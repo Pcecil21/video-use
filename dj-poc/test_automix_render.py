@@ -101,6 +101,18 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(names["true peak (dBFS)"]["pass"])
         self.assertTrue(names["beat offset in drop (ms)"]["pass"])
 
+    def test_a_failing_listening_scorer_cannot_lose_the_render(self):
+        # Real case: the scorer crashed the process after the mix was written and before the run was logged.
+        import sys
+        from unittest.mock import patch
+        spec = json.loads(json.dumps(self.spec)); spec["mix"]["hall_db"] = -19.0     # a different render
+        with patch.object(automix, "LISTEN_CMD", [sys.executable, "-c", "import sys; sys.exit(3)", "--run"]):
+            run_dir, card = automix.render(spec, listen=True)
+        h = ar.history(Path(spec["out_dir"]) / "ratings.jsonl")
+        self.assertIn(run_dir.name, h)
+        self.assertIsNone(h[run_dir.name]["listen"])
+        self.assertTrue((run_dir / "mix.wav").exists())
+
     def test_run_is_logged_for_rating(self):
         log = Path(self.spec["out_dir"]) / "ratings.jsonl"
         h = ar.history(log)
