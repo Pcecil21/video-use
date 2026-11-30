@@ -226,6 +226,51 @@ class SpeechTests(unittest.TestCase):
         self.assertTrue(all(any(a <= s["at_bar"] < z for a, z in drops) for s in slots))
 
 
+class FloatingVocalTests(unittest.TestCase):
+    """A vocal that cannot be locked to the beat (Pete: "the cut over to higher love is not natural").
+
+    Measured on that render: the singer first appeared, at full level, on the same instant as the drop, in a
+    different tempo from the beat. The rule: such a vocal is introduced early and far away, rises through the
+    first build so it ENDS as the drop lands, stays off the drops, and gets its chorus uncut over a quiet coda."""
+
+    PHRASES = [{"start": s, "end": e, "peak": p} for s, e, p in
+               ((3.1, 12.6, 2.0), (27.8, 31.6, 1.0), (48.4, 52.5, 2.6), (53.6, 65.2, 1.9), (66.2, 76.4, 2.1), (92.4, 96.6, 0.6))]
+
+    def setUp(self):
+        self.sections = ad.section_plan(24, 12, coda_bars=16)
+        self.sec = {s["name"]: s["bars"] for s in self.sections}
+        self.bar, self.beat = 1.936, 0.484
+        self.slots = ad.plan_float(self.PHRASES, self.sections, self.bar, self.beat, hooks=[53.6, 66.2, 48.4])
+
+    def test_plan_ends_with_a_coda_instead_of_the_drop_songs_outro(self):
+        self.assertEqual(self.sections[-1]["name"], "coda")
+        self.assertEqual(self.sections[-1]["bars"][1] - self.sections[-1]["bars"][0], 16)
+        self.assertNotIn("outro", self.sec)
+
+    def test_nothing_sung_starts_or_runs_on_a_drop(self):
+        for s in self.slots:
+            t0 = s["at_bar"] * self.bar + s["offset_beats"] * self.beat; t1 = t0 + s["end"] - s["start"]
+            for d in ("drop 1", "drop 2"):
+                a, z = (b * self.bar for b in self.sec[d])
+                self.assertFalse(t0 < z and t1 > a + 0.01, (s, d))
+
+    def test_the_build_line_ends_just_as_the_drop_lands(self):
+        s = next(x for x in self.slots if x["at_bar"] == self.sec["build 1"][0])
+        end = s["at_bar"] * self.bar + s["offset_beats"] * self.beat + s["end"] - s["start"]
+        self.assertAlmostEqual(self.sec["drop 1"][0] * self.bar - end, 0.5, delta=0.05)
+        self.assertEqual(s["start"], 53.6)                               # the first named hook
+
+    def test_the_singer_is_heard_far_away_before_the_build(self):
+        tease = [s for s in self.slots if s.get("distant")]
+        self.assertEqual(len(tease), 1)
+        self.assertLess(tease[0]["at_bar"], 4)
+        self.assertEqual(tease[0]["start"], 48.4)                        # the shortest hook line
+
+    def test_the_coda_carries_the_chorus_as_it_was_sung_in_one_piece(self):
+        s = next(x for x in self.slots if x["at_bar"] >= self.sec["coda"][0])
+        self.assertEqual((s["start"], s["end"]), (48.4, 76.4))           # no cuts between the three lines
+
+
 class SectionPlanTests(unittest.TestCase):
     def test_full_plan_matches_the_shape_that_was_built_by_hand(self):
         s = ad.section_plan(drop_bars=24, outro_bars=12)

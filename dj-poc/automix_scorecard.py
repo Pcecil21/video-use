@@ -187,7 +187,7 @@ def verdict(checks):
 DEFAULT_GATES = {
     "true_peak_max": -1.0, "lufs_tolerance": 0.6, "lane_residual_max_db": -10.0, "phrase_overlap_s": 0.5,
     "grid_shift_ms": 25.0, "grid_kinds": ["drop"], "key_share_min": 0.55, "drop_contrast_min_db": 3.0,
-    "vocal_vs_rest_drop_db": [-8.0, 6.0],
+    "voice_vs_backing_db": [-8.0, 12.0],
 }
 
 
@@ -226,12 +226,15 @@ def score_run(run_dir):
     contrast = drop_contrast_db(mix, sr, sections)
     if contrast is not None:
         checks.append(check("drop louder than verse (dB)", round(contrast, 1), ">=", g["drop_contrast_min_db"]))
-        drops = [s for s in sections if s["kind"] == "drop"]
-        seg = lambda x: np.concatenate([_mono(x)[int(s["start_s"] * sr): int(s["end_s"] * sr)] for s in drops])
+    # Balance is judged where the singing actually is. (It used to be measured over the drops, which is wrong
+    # for a mix whose drops are instrumental.)
+    sung = [p for p in info["placed"] if p.get("kind", "vocal") == "vocal"]
+    if sung:
+        seg = lambda x: np.concatenate([_mono(x)[int(p["start_s"] * sr): min(int(p["end_s"] * sr), n)] for p in sung])
         bal = round(float(_rms_db(seg(lanes["vocals"][:n])) - _rms_db(seg(backing))), 1)
-        lo, hi = g["vocal_vs_rest_drop_db"]
-        checks.append(check("vocal vs backing in drops (dB)", bal, ">=", lo))
-        checks.append(check("vocal not over backing in drops (dB)", bal, "<=", hi))
+        lo, hi = g.get("vocal_vs_rest_drop_db", g["voice_vs_backing_db"])       # the old key is still honoured
+        checks.append(check("sung voice vs backing (dB)", bal, ">=", lo))
+        checks.append(check("sung voice not over backing (dB)", bal, "<=", hi))
     for name, pf in (info.get("preflight") or {}).items():
         if "max_drift_ms" in pf:
             checks.append(check(f"source grid drift: {name} (ms)", pf["max_drift_ms"], "<=", 40.0, gate=False))

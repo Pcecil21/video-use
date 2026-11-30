@@ -310,7 +310,7 @@ def render(spec, spec_path=None, listen=False):
     voc = voc - ess * (1 - db2lin(-0.6 * np.clip(env_db(ess, 1, 60) - env_db(voc, 1, 60) + 8.0, 0, 12)))   # de-ess
     e = env_db(voc, 8, 140)
     voc = voc * db2lin(-np.clip(e - np.percentile(e[e > act_thr], 50), 0, None) * (1 - 1 / vcfg["comp_ratio"]))
-    lead = np.zeros(N); placed = []
+    lead = np.zeros(N); far = np.zeros(N); placed = []       # far: lines heard from a distance (a tease before the feature)
     for slot in vcfg["slots"]:
         # A slot may carry its own lead-in and tail (draft sets them from the space around each line), so a
         # held note keeps its decay and a cut never runs into the next words.
@@ -319,7 +319,10 @@ def render(spec, spec_path=None, listen=False):
         clip = edges(voc[max(a, 0):b], min(0.05, pb), min(0.6, max(0.25, 0.7 * pa)))
         # offset_beats: where the phrase's first sound sits relative to the bar's downbeat (negative = pickup)
         pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(pb * vsrc.ratio * SR)
-        add(lead, clip, pos)
+        if slot.get("distant"):
+            add(far, signal.sosfilt(butter("bandpass", [400, 2600]), clip), pos)
+        else:
+            add(lead, clip, pos)
         placed.append({"bar": slot["at_bar"], "kind": "vocal", "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
 
     # --- percussion, effects, ambience from the kit
@@ -375,7 +378,9 @@ def render(spec, spec_path=None, listen=False):
     ref_bars = mix_cfg.get("ride_ref_bars")
     ref = np.median(back_env[dst(ref_bars[0]):dst(ref_bars[1])]) if ref_bars else np.median(back_env[active])
     ref = max(ref, -60.0)
-    lead = lead * db2lin((ref + mix_cfg["vocal_over_bed_db"] - rms_db(lead[active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
+    vgain = db2lin((ref + mix_cfg["vocal_over_bed_db"] - rms_db(lead[active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
+    lead = lead * vgain
+    far = far * vgain * db2lin(-8.0)                         # a distant line: quiet and narrow dry, mostly hall (below)
 
     # --- speech (optional): a spoken voice placed line by line, never stretched or pitched. It is levelled
     #     against the backing the same way as the singing, a little louder because speech has to be understood.
@@ -411,7 +416,7 @@ def render(spec, spec_path=None, listen=False):
     for p in placed:                                # the last 0.45 s of every phrase is thrown into the echo
         i1 = int(p["end_s"] * SR) - int(0.25 * SR); send[max(i1 - int(0.45 * SR), 0):i1] = 1.0
     send = signal.sosfiltfilt(butter("lowpass", 20, 1), send)
-    dl_in = signal.sosfilt(butter("bandpass", [400, 3000]), (lead + talk) * send)
+    dl_in = signal.sosfilt(butter("bandpass", [400, 3000]), (lead + far + talk) * send)
     q = int(round(mix_cfg["delay_beats"] * beat * SR)); dly = np.zeros((N, 2))
     for tap in range(1, 8):
         g = mix_cfg["delay_feedback"] ** (tap - 1)
@@ -420,7 +425,7 @@ def render(spec, spec_path=None, listen=False):
         dly[tap * q:, tap % 2] += g * dl_in[: N - tap * q]
         dly[tap * q:, (tap + 1) % 2] += 0.3 * g * dl_in[: N - tap * q]
     dly = signal.sosfilt(butter("lowpass", 3500), dly, axis=0) * db2lin(mix_cfg["delay_db"])
-    vwet = reverb(lead + 0.45 * talk + 0.6 * dly.mean(1))      # speech gets less hall so the words stay clear
+    vwet = reverb(lead + 3.0 * far + 0.45 * talk + 0.6 * dly.mean(1))      # speech gets less hall so the words stay clear
     vwet *= db2lin(rms_db(lead[active]) + mix_cfg["hall_db"] - rms_db(reverb(lead)[active]))
     throw = np.zeros((N, 2))
     for end in spec.get("hall_throws", []):         # last bar before `end` rings into the hall
@@ -431,7 +436,7 @@ def render(spec, spec_path=None, listen=False):
 
     # --- lanes, bus glue, soft clip, loudness, limiter
     tail = np.clip((N - np.arange(N)) / (min(3.0, spec.get("tail_s", 6.0) / 2) * SR), 0, 1)[:, None]
-    voice = lead + talk
+    voice = lead + far + talk
     out = {"vocals": (np.stack([voice, voice], 1) + vwet + dly + fx["vocals"]) * tail,
            "drums": (lanes["drums"] + perc + fx["drums"]) * tail,
            "music": (lanes["music"] + fx["music"] + amb + mwet) * tail,

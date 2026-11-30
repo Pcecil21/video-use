@@ -26,7 +26,11 @@ What it works out for each song: a constant tempo grid fitted to the onsets, the
 
 With `--speech`, the speaker talks over the intro, verses and builds, and the singing is kept to the drops, so only one voice is heard at a time. The speech is never stretched or pitched. Short bursts are grouped into lines with their pauses kept; lines go on bar lines in spoken order; a long closing line is saved for the build into the final drop; verse 2 repeats the lines. `--skip-speech 24.1` leaves a line out. Use a voice-isolated file: draft does not separate speech from music.
 
-If the sung vocal's tempo is more than 15% from the mix tempo, it is left at its own speed and each sung line starts on a bar line.
+If the sung vocal's tempo is more than 15% from the mix tempo, it is left at its own speed and it **floats**: it is never put on a drop. A short hook line is heard early and far away, the first hook rises through build 1 and ends half a second before the drop, the drops are instrumental, and the mix ends on a 16-bar coda over the bed (instead of the drop song's outro) where the chorus plays in one uncut piece. This rule came from a render where a free-tempo ballad vocal first appeared on the drop itself and was heard as an unnatural cut.
+
+`--hooks 53.6,66.2,48.4` names the hook lines by their start time in the vocal song, in order: the first rises through the build, and together they form the coda's chorus. Without it the three loudest phrases are used, which is a weak guide when a singer is even.
+
+Sung lines run through breaths (pauses under 0.8 s), and each cut keeps up to 0.35 s before and 1.5 s after, never into the neighbouring words.
 
 First use, 2026-11-29: `We-Coming-01\runs\3b5fc233f3` (Deion Sanders over Anders Ponsaing "Offshore", Ben Böhmer "Beyond Beliefs" drops, James Vincent McMorrow "Higher Love" hook), scorecard passed with no spec edits, speech 4–7 dB over the bed.
 

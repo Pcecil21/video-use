@@ -101,6 +101,21 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(names["true peak (dBFS)"]["pass"])
         self.assertTrue(names["beat offset in drop (ms)"]["pass"])
 
+    def test_a_distant_slot_is_much_quieter_dry_than_a_normal_one(self):
+        base = json.loads(json.dumps(self.spec)); base["mix"]["hall_db"] = -40.0; base["mix"]["delay_db"] = -60.0; base["mix"]["ride"] = 0.0
+        base["beds"] = [{"sources": ["bed"], "lane": "drums", "at_bar": 0, "from_bar": 2, "bars": 8, "gain_db": 0.0}]
+
+        def level(distant):
+            spec = json.loads(json.dumps(base)); spec["seed"] = 6 + int(distant)
+            spec["vocal"]["slots"] = [{"at_bar": 1, "start": 5.0, "end": 6.0, "offset_beats": 0.0},
+                                      {"at_bar": 5, "start": 12.0, "end": 13.0, "offset_beats": 0.0, "distant": distant}]
+            run_dir, _ = automix.render(spec)
+            vox, sr = sf.read(run_dir / "lane-vocals.wav")
+            seg = vox[int(10.1 * sr): int(10.9 * sr)]                    # bar 5 = 10.0 s
+            return 10 * np.log10((seg ** 2).mean() + 1e-12)
+
+        self.assertLess(level(True), level(False) - 5.0)
+
     def test_a_slot_can_carry_its_own_lead_in_and_tail(self):
         # A held sung note needs its decay: a slot may ask for a longer tail than the default 0.45 s.
         spec = json.loads(json.dumps(self.spec)); spec["mix"]["hall_db"] = -17.0

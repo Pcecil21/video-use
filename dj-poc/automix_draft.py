@@ -149,15 +149,18 @@ def pick_bed(levels, need):
     return None if best is None else int(best[1])
 
 
-def section_plan(drop_bars, outro_bars):
+def section_plan(drop_bars, outro_bars, coda_bars=0):
     """The arrangement as named sections with bar ranges. Drops are whole 8-bar blocks: up to 16 the first time,
-    up to 24 the second."""
+    up to 24 the second. With `coda_bars`, the mix ends on a quiet coda over the bed instead of the drop song's
+    own outro (used when the vocal floats free of the beat and needs somewhere calm to sing its chorus)."""
     whole = (int(drop_bars) // 8) * 8
     if whole < 8:
         raise ValueError(f"the drop song's loud section is only {drop_bars} bars; at least 8 are needed")
     plan = [("intro", "intro", 8), ("verse 1", "verse", 16), ("build 1", "build", 8), ("drop 1", "drop", min(16, whole)),
             ("verse 2", "verse", 16), ("build 2", "build", 8), ("drop 2", "drop", min(24, whole))]
-    if outro_bars >= 4:
+    if coda_bars:
+        plan.append(("coda", "outro", int(coda_bars)))
+    elif outro_bars >= 4:
         plan.append(("outro", "outro", min(12, int(outro_bars))))
     out, at = [], 0
     for name, kind, n in plan:
@@ -320,6 +323,65 @@ def cut_pads(phrases, start):
     before = order[i]["start"] - order[i - 1]["end"] if i > 0 else 9.0
     after = order[i + 1]["start"] - order[i]["end"] if i + 1 < len(order) else 9.0
     return round(min(0.35, max(0.1, before - 0.1)), 2), round(min(1.5, max(0.3, after - 0.15)), 2)
+
+
+def plan_float(phrases, sections, bar_s, beat_s, hooks=None, exclude=(), verses=False):
+    """Placement for a vocal that is NOT locked to the beat (its tempo is too far from the mix, so it plays at
+    its own speed). Putting such a voice on a drop sounded like two recordings, worse still when the drop was
+    the first time the singer was heard. So:
+
+      - a short hook line is heard early, far away, so the voice is established;
+      - the first hook rises through build 1 and ENDS half a second before the drop lands;
+      - nothing is sung on a drop;
+      - the coda gets the chorus exactly as it was sung, in one piece when the named hooks fit;
+      - with `verses` (no spoken voice in the mix), other lines sit on the verses, where the bed is calm."""
+    ok = [p for p in phrases if not any(abs(p["start"] - e) < 0.5 for e in exclude)
+          and p["end"] - p["start"] >= 1.5 and p["peak"] > -12.0]
+    dur = lambda p: p["end"] - p["start"]
+    if hooks:
+        H = []
+        for t in hooks:
+            p = min(phrases, key=lambda q: abs(q["start"] - t))
+            if abs(p["start"] - t) > 1.0:
+                raise ValueError(f"no sung phrase starts near {t} s; phrase starts are {[p['start'] for p in phrases]}")
+            H.append(p)
+    else:
+        H = sorted([p for p in ok if dur(p) <= 7.0 * bar_s], key=lambda p: -p["peak"])[:3]
+    if not H:
+        return []
+    sec = {s["name"]: s["bars"] for s in sections}
+    slots = []
+
+    def put(bar, start, end, offset_beats, **extra):
+        pb, _ = cut_pads(phrases, start)
+        _, pa = cut_pads(phrases, max((p for p in phrases if p["end"] <= end + 1e-6), key=lambda p: p["end"])["start"])
+        slots.append({"at_bar": int(bar), "start": start, "end": end, "offset_beats": round(float(offset_beats), 3),
+                      "pad_before_s": pb, "pad_after_s": pa, **extra})
+
+    tease = min(H, key=dur)
+    if dur(tease) <= 2.6 * bar_s:                                    # fits before the first spoken or sung line at bar 4
+        put(1, tease["start"], tease["end"], 0.0, distant=True)
+    lead = H[0]
+    if dur(lead) <= 7.0 * bar_s:
+        gap = (sec["drop 1"][0] - sec["build 1"][0]) * bar_s - 0.5 - dur(lead)
+        put(sec["build 1"][0], lead["start"], lead["end"], gap / beat_s)
+    if "coda" in sec:
+        room = (sec["coda"][1] - sec["coda"][0] - 1.5) * bar_s
+        a, z = min(p["start"] for p in H), max(p["end"] for p in H)
+        if z - a <= room:                                            # the whole chorus, uncut
+            put(sec["coda"][0] + 1, a, z, 0.0)
+        else:
+            longest = max((p for p in H if dur(p) <= room), key=dur, default=None)
+            if longest:
+                put(sec["coda"][0] + 1, longest["start"], longest["end"], 0.0)
+    if verses:
+        used = {p["start"] for p in H}
+        pool = [p for p in ok if p["start"] not in used and dur(p) <= 3.4 * bar_s]
+        for name, count in (("verse 1", 3), ("verse 2", 4)):
+            for k in range(count):
+                if pool:
+                    p = pool.pop(0); put(sec[name][0] + 4 * k, p["start"], p["end"], 0.0)
+    return sorted(slots, key=lambda s: s["at_bar"])
 
 
 def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=(), hooks_only=False, hooks=None):
@@ -506,7 +568,9 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     outro = 0
     while db_ + outro < f0 + len(lv) and lv[db_ + outro - f0] > floor and outro < 12:
         outro += 1
-    sections = section_plan(db_ - da, outro)
+    ratio, locked = vocal_ratio(beat, v["period"])
+    # A vocal that cannot be beat-locked gets a calm coda over the bed for its chorus instead of the drop song's outro.
+    sections = section_plan(db_ - da, outro, coda_bars=0 if locked else 16)
     sec = {s["name"]: s["bars"] for s in sections}
     n_bars = sections[-1]["bars"][1]
     d1, d2 = sec["drop 1"][1] - sec["drop 1"][0], sec["drop 2"][1] - sec["drop 2"][0]
@@ -538,18 +602,17 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     phrases = find_phrases(vx.mean(1), vsr, gap_s=0.8)    # a sung line runs through its breaths
     for p in phrases:
         p["offset_beats"] = phrase_offset_beats(p["start"], v["period"], v["offset"], v["downbeat_index"])
-    ratio, locked = vocal_ratio(beat, v["period"])
-    if not locked:                                        # too far from the mix tempo: keep the singer's own speed,
-        for p in phrases:                                 # and start each line on the bar line
-            p["offset_beats"] = 0.0
-    slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude, hooks_only=speech is not None, hooks=hooks)
+    if locked:
+        slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude, hooks_only=speech is not None, hooks=hooks)
+    else:                                                 # too far from the mix tempo: own speed, off the drops
+        slots = plan_float(phrases, sections, bar_s, beat, hooks=hooks, exclude=exclude, verses=speech is None)
     speech_slots = []
     if speech is not None:                                # a spoken voice: grouped into lines, placed unstretched
         sx, ssr = librosa.load(speech, sr=16000, mono=True)
         speech_slots = plan_speech(group_lines(find_phrases(sx, ssr), max_s=3.3 * bar_s, long_s=7.2 * bar_s), sections, bar_s, exclude_speech)
         if not speech_slots:
             raise ValueError(f"{Path(speech).name}: no spoken lines found")
-    if len(slots) < (2 if speech is not None else 4):
+    if len(slots) < (2 if speech is not None or not locked else 4):
         raise ValueError(f"only {len(slots)} vocal phrases could be placed; the vocal stem may be empty or too continuous to split")
 
     # --- beds
@@ -565,6 +628,9 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
         if "outro" in sec:
             beds.append({"sources": [src], "lane": lane, "at_bar": sec["outro"][0], "from_bar": db_, "bars": sec["outro"][1] - sec["outro"][0],
                          "gain_db": 3.0 if src == "drop_other" else 0.0})
+    if "coda" in sec:                                     # the bed returns after the last drop
+        beds.append({"sources": ["bed"], "lane": "music", "at_bar": sec["coda"][0], "from_bar": bk + 8,
+                     "bars": sec["coda"][1] - sec["coda"][0] + 1.5, "fade_in_bars": 1, "fade_out_bars": 3})
 
     grid = lambda an: {"beat_s": an["period"], "offset_s": an["offset"], "downbeat_index": an["downbeat_index"]}
     bed_t0 = max(_bar_time(b, bk) - 3.0, 0.0); bed_t1 = min(_bar_time(b, bk + max(second_from + 18, 26)) + 3.0, b["duration"])
@@ -585,14 +651,14 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
                    {"sources": ["bed"], "ref_bars": [bk + 8, bk + 24], "rms_db": -22.0}],
         "beds": beds,
         "vocal": {"source": "vox", "slots": slots},
-        "hall_throws": [sec["verse 2"][0]] + ([sec["outro"][0]] if "outro" in sec else []),
+        "hall_throws": [sec["verse 2"][0]] + [sec[k][0] for k in ("outro", "coda") if k in sec],
         "mix": {"vocal_over_bed_db": 9.0, "ride": 0.75, "ride_ref_bars": sec["verse 1"], "hall_db": -11.0, "delay_db": -7.0, "hall_rt_s": 3.8,
                 "bed_hall_send": {"bed": 0.10}},
         "tunables": {"mix.vocal_over_bed_db": [5.0, 13.0], "mix.hall_db": [-17.0, -5.0], "mix.delay_db": [-13.0, -1.0],
                      "mix.ride": [0.35, 1.0], "mix.hall_rt_s": [2.2, 5.4]},
         "notes": {"drafted_from": {"vocal": str(vocal), "bed": str(bed), "drop": str(drop)},
                   "vocal_key": v["key"], "drop_shift_st": drop_st, "bed_shift_st": bed_st,
-                  "drop_bars": [da, db_], "bed_from_bar": bk, "vocal_stretch": round(ratio, 4), "vocal_beat_locked": locked, "bed_stretch": round(beat / b["period"], 4)},
+                  "drop_bars": [da, db_], "bed_from_bar": bk, "vocal_stretch": round(ratio, 4), "vocal_beat_locked": locked, "vocal_plan": "bar-locked" if locked else "floating: tease, build, coda", "bed_stretch": round(beat / b["period"], 4)},
     }
     if speech is not None:
         spec["sources"]["speech"] = {"file": str(speech), "mono": True}
@@ -600,12 +666,13 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
         spec["notes"]["drafted_from"]["speech"] = str(speech)
     if kit is not None:
         verses = [sec["verse 1"], sec["verse 2"]]; drops = [sec["drop 1"], sec["drop 2"]]
+        calm = verses + ([sec["coda"]] if "coda" in sec else [])     # heartbeat sections
         sixteenths = lambda ov: [[bt + o, vel] for bt in range(4) for o, vel in ov]
         late = [[a + 4, z] for a, z in verses]              # shaker joins 4 bars into each verse
         spec["kit"] = str(kit)
         spec["kit_tuning"] = {"frame": round(note_in_range(v["tonic"], 60, 125), 2), "impact": round(note_in_range((v["tonic"] + 7) % 12, 40, 75), 2)}
         spec["percussion"] = [
-            {"sample": "frame", "bars": [[4, verses[0][1]], verses[1]], "beats": [[0.0, 1.0], [1.5, 0.55]], "gain": 0.085, "hall": 0.07, "jitter_ms": 3},
+            {"sample": "frame", "bars": [[4, calm[0][1]]] + calm[1:], "beats": [[0.0, 1.0], [1.5, 0.55]], "gain": 0.085, "hall": 0.07, "jitter_ms": 3},
             {"sample": "shaker_down", "bars": late, "beats": sixteenths([(0.0, 0.7), (0.5, 1.0)]), "gain": 0.028, "vel_random": 0.3, "jitter_ms": 3},
             {"sample": "shaker_up", "bars": late, "beats": sixteenths([(0.25, 0.45), (0.75, 0.5)]), "gain": 0.028, "vel_random": 0.3, "jitter_ms": 3},
             {"sample": "claps", "bars": drops, "beats": [[1.0, 1.0], [3.0, 1.0]], "gain": 0.20, "hall": 0.10, "jitter_ms": 2},
@@ -616,7 +683,7 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
             {"sample": "impact", "bar": a, "gain": 0.60})]
         spec["events"] += [{"sample": "crash_soft", "bar": a + 8 * i, "gain": 0.16} for a, z in drops for i in range(1, (z - a) // 8)]
         spec["events"] += [{"sample": "crash", "bar": z, "gain": 0.20} for _, z in drops if z < n_bars]
-        quiet = [[0, verses[0][1]], verses[1]] + ([[sec["outro"][0], n_bars + 3]] if "outro" in sec else [])
+        quiet = [[0, verses[0][1]], verses[1]] + [[sec[k][0], n_bars + 3] for k in ("outro", "coda") if k in sec]
         spec["ambience"] = [{"sample": "ocean", "bars": quiet, "rms_db": -40.0},
                             {"sample": "chime_slow_down", "loop": False, "at_bars": [0], "gain": 0.035},
                             {"sample": "chime_down", "loop": False, "at_bars": [sec["verse 2"][0]], "gain": 0.05}]
