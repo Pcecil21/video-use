@@ -101,6 +101,15 @@ class RenderTests(unittest.TestCase):
         self.assertTrue(names["true peak (dBFS)"]["pass"])
         self.assertTrue(names["beat offset in drop (ms)"]["pass"])
 
+    def test_a_slot_can_carry_its_own_lead_in_and_tail(self):
+        # A held sung note needs its decay: a slot may ask for a longer tail than the default 0.45 s.
+        spec = json.loads(json.dumps(self.spec)); spec["mix"]["hall_db"] = -17.0
+        spec["vocal"]["slots"] = [{"at_bar": 1, "start": 5.0, "end": 5.6, "offset_beats": 0.0, "pad_before_s": 0.3, "pad_after_s": 1.5}]
+        run_dir, _ = automix.render(spec)
+        p = json.loads((run_dir / "render_info.json").read_text())["placed"][0]
+        self.assertAlmostEqual(p["start_s"], 1 * 4 * BEAT - 0.3, delta=0.02)
+        self.assertAlmostEqual(p["end_s"] - p["start_s"], 0.3 + 0.6 + 1.5, delta=0.03)
+
     def test_speech_is_placed_on_its_bar_and_reported_with_the_vocal(self):
         d = Path(self.tmp.name)
         sf.write(d / "talk.wav", tone_bursts(20, starts=[2.0], length_s=1.5), SR, subtype="FLOAT")

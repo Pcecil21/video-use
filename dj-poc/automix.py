@@ -10,7 +10,7 @@ effects are added from a sample kit, and the mix settings. `render(spec)`:
      <out_dir>/ratings.jsonl so it can be rated and used as the base for the next variant.
 
 Command line:
-  python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--speech <file>] [--skip-speech <s,...>] [--render]
+  python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--speech <file>] [--skip-speech <s,...>] [--hooks <s,...>] [--render]
   python automix.py render  <spec.json> [--no-listen]
   python automix.py score   <run folder>
   python automix.py listen  <out_dir> <run id>
@@ -312,10 +312,13 @@ def render(spec, spec_path=None, listen=False):
     voc = voc * db2lin(-np.clip(e - np.percentile(e[e > act_thr], 50), 0, None) * (1 - 1 / vcfg["comp_ratio"]))
     lead = np.zeros(N); placed = []
     for slot in vcfg["slots"]:
-        a = vsrc.at(slot["start"] - vcfg["pad_before_s"]); b = vsrc.at(slot["end"] + vcfg["pad_after_s"])
-        clip = edges(voc[max(a, 0):b], 0.05, 0.25)
+        # A slot may carry its own lead-in and tail (draft sets them from the space around each line), so a
+        # held note keeps its decay and a cut never runs into the next words.
+        pb, pa = slot.get("pad_before_s", vcfg["pad_before_s"]), slot.get("pad_after_s", vcfg["pad_after_s"])
+        a = vsrc.at(slot["start"] - pb); b = vsrc.at(slot["end"] + pa)
+        clip = edges(voc[max(a, 0):b], min(0.05, pb), min(0.6, max(0.25, 0.7 * pa)))
         # offset_beats: where the phrase's first sound sits relative to the bar's downbeat (negative = pickup)
-        pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(vcfg["pad_before_s"] * vsrc.ratio * SR)
+        pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(pb * vsrc.ratio * SR)
         add(lead, clip, pos)
         placed.append({"bar": slot["at_bar"], "kind": "vocal", "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
 
@@ -523,7 +526,8 @@ def main(argv):
         skip = [float(x) for x in opt("--skip").split(",")] if opt("--skip") else []
         skip_speech = [float(x) for x in opt("--skip-speech").split(",")] if opt("--skip-speech") else []
         spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
-                                   speech=opt("--speech"), exclude_speech=skip_speech)
+                                   speech=opt("--speech"), exclude_speech=skip_speech,
+                                   hooks=[float(x) for x in opt("--hooks").split(",")] if opt("--hooks") else None)
         print(automix_draft.describe(spec)); print("wrote", Path(opt("--out")) / "spec.json")
         if "--render" not in argv:
             return 0

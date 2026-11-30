@@ -312,7 +312,17 @@ def plan_speech(lines, sections, bar_s, exclude=()):
     return slots
 
 
-def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=(), hooks_only=False):
+def cut_pads(phrases, start):
+    """(lead-in s, tail s) for the phrase beginning at `start`: up to 0.35 s before and 1.5 s after, but never
+    into the words of the neighbouring phrase."""
+    order = sorted(phrases, key=lambda p: p["start"])
+    i = next(k for k, p in enumerate(order) if abs(p["start"] - start) < 1e-6)
+    before = order[i]["start"] - order[i - 1]["end"] if i > 0 else 9.0
+    after = order[i + 1]["start"] - order[i]["end"] if i + 1 < len(order) else 9.0
+    return round(min(0.35, max(0.1, before - 0.1)), 2), round(min(1.5, max(0.3, after - 0.15)), 2)
+
+
+def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=(), hooks_only=False, hooks=None):
     """Choose which phrase goes on which bar. Loudest three phrases are the hooks (drops); the phrase sung just
     before each hook leads into it (builds); the remaining phrases fill the verses in the order they were sung.
     Every placement is checked against the one before it so no two overlap."""
@@ -320,7 +330,16 @@ def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=(), hooks_only=
     ok = [p for p in phrases if not any(abs(p["start"] - e) < 0.5 for e in exclude)
           and p["end"] - p["start"] >= 1.5 and p["peak"] > -12.0]
     dur = lambda p: (p["end"] - p["start"]) * ratio
-    hooks = sorted([p for p in ok if dur(p) <= 7.4 * bar_s], key=lambda p: -p["peak"])[:3]
+    if hooks:                                             # hooks named by their start time in the vocal song, in order
+        named = []
+        for t in hooks:
+            p = min(phrases, key=lambda q: abs(q["start"] - t))
+            if abs(p["start"] - t) > 1.0:
+                raise ValueError(f"no sung phrase starts near {t} s; phrase starts are {[p['start'] for p in phrases]}")
+            named.append(p)
+        hooks = named
+    else:                                                 # otherwise the three loudest: a weak guide when a singer is even
+        hooks = sorted([p for p in ok if dur(p) <= 7.4 * bar_s], key=lambda p: -p["peak"])[:3]
     hook_starts = {p["start"] for p in hooks}
     leads = {}
     for h in hooks:
@@ -339,7 +358,9 @@ def plan_vocals(phrases, sections, bar_s, beat_s, ratio, exclude=(), hooks_only=
         t0 = bar * bar_s + p["offset_beats"] * beat_s
         if t0 < last_end - 0.3:
             return False
-        slots.append({"at_bar": int(bar), "start": p["start"], "end": p["end"], "offset_beats": round(p["offset_beats"], 3)})
+        pb, pa = cut_pads(phrases, p["start"])
+        slots.append({"at_bar": int(bar), "start": p["start"], "end": p["end"], "offset_beats": round(p["offset_beats"], 3),
+                      "pad_before_s": pb, "pad_after_s": pa})
         last_end = t0 + dur(p)
         return True
 
@@ -468,7 +489,7 @@ def _bar_time(an, k):
 
 # ------------------------------------------------------------------ the draft
 def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_track, separator=separate, kit=DEFAULT_KIT, log=print,
-          speech=None, exclude_speech=()):
+          speech=None, exclude_speech=(), hooks=None):
     """Analyze three songs and return an automix spec (also written to <out_dir>/spec.json)."""
     out_dir = Path(out_dir); work = out_dir / "draft"; work.mkdir(parents=True, exist_ok=True)
     log("analyzing drop song ..."); d = analyze(drop, work, tracker)
@@ -514,14 +535,14 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     if vocal_stem is None:
         log("separating vocal ..."); vocal_stem = separator(Path(vocal), "vocal", work)["vocals"]
     vx, vsr = sf.read(vocal_stem, always_2d=True)
-    phrases = find_phrases(vx.mean(1), vsr)
+    phrases = find_phrases(vx.mean(1), vsr, gap_s=0.8)    # a sung line runs through its breaths
     for p in phrases:
         p["offset_beats"] = phrase_offset_beats(p["start"], v["period"], v["offset"], v["downbeat_index"])
     ratio, locked = vocal_ratio(beat, v["period"])
     if not locked:                                        # too far from the mix tempo: keep the singer's own speed,
         for p in phrases:                                 # and start each line on the bar line
             p["offset_beats"] = 0.0
-    slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude, hooks_only=speech is not None)
+    slots = plan_vocals(phrases, sections, bar_s, beat, ratio, exclude, hooks_only=speech is not None, hooks=hooks)
     speech_slots = []
     if speech is not None:                                # a spoken voice: grouped into lines, placed unstretched
         sx, ssr = librosa.load(speech, sr=16000, mono=True)

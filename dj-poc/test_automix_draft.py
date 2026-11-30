@@ -132,6 +132,32 @@ class VocalTests(unittest.TestCase):
         for build, drop in (("build 1", "drop 1"), ("build 2", "drop 2")):
             self.assertEqual(by_bar[sec[build][0]], by_bar[sec[drop][0]] - 10.0)   # the phrase sung just before that hook
 
+    def test_a_breath_does_not_end_a_sung_line(self):
+        # Real case ("Higher Love" on a drop, called "cut awkwardly"): 3.11-6.13 s was used alone, but the
+        # sentence carries on 0.59 s later. Gaps of 1 s and more separate lines; half a second is a breath.
+        sr = 16000; x = np.zeros(sr * 30); tone = lambda n: 0.3 * np.sin(2 * np.pi * 330 * np.arange(n) / sr)
+        for a, b in ((3.11, 6.13), (6.72, 12.62), (13.61, 16.0)):
+            x[int(a * sr): int(b * sr)] = tone(int(b * sr) - int(a * sr))
+        ph = ad.find_phrases(x, sr, gap_s=0.8)
+        self.assertEqual([(round(p["start"], 1), round(p["end"], 1)) for p in ph], [(3.1, 12.6), (13.6, 16.0)])
+
+    def test_named_hooks_go_on_the_drops_in_the_order_given(self):
+        phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i), "offset_beats": 0.0} for i in range(12)]
+        sections = ad.section_plan(24, 12); sec = {s["name"]: s["bars"] for s in sections}
+        slots = ad.plan_vocals(phrases, sections, bar_s=2.0, beat_s=0.5, ratio=1.0, hooks_only=True, hooks=[50.2, 60.0, 40.0])
+        by_bar = {s["at_bar"]: s["start"] for s in slots}
+        d1, d2 = sec["drop 1"][0], sec["drop 2"][0]
+        self.assertEqual([by_bar[d1], by_bar[d1 + 8]], [50.0, 60.0])                     # first two, in order
+        self.assertEqual([by_bar[d2], by_bar[d2 + 8], by_bar[d2 + 16]], [40.0, 50.0, 60.0])   # then the third, and round again
+        with self.assertRaises(ValueError):
+            ad.plan_vocals(phrases, sections, 2.0, 0.5, 1.0, hooks_only=True, hooks=[333.0])  # no phrase starts there
+
+    def test_each_cut_gets_as_much_lead_in_and_tail_as_its_neighbours_allow(self):
+        phrases = [{"start": 10.0, "end": 14.0}, {"start": 14.4, "end": 18.0}, {"start": 30.0, "end": 33.0}]
+        self.assertEqual(ad.cut_pads(phrases, 10.0), (0.35, 0.3))     # next line starts 0.4 s later: short tail, never into it
+        self.assertEqual(ad.cut_pads(phrases, 14.4), (0.3, 1.5))      # 0.4 s before it, 12 s of space after: full tail
+        self.assertEqual(ad.cut_pads(phrases, 30.0), (0.35, 1.5))
+
     def test_excluded_phrases_are_never_placed(self):
         phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i), "offset_beats": 0.0} for i in range(12)]
         slots = ad.plan_vocals(phrases, ad.section_plan(24, 12), bar_s=2.0, beat_s=0.5, ratio=1.0, exclude=[110.0, 20.2])
