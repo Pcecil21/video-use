@@ -213,7 +213,9 @@ class StemReceiptsAreChecked(Base):
         folder = self.tmp / "stems" / "x"
         v = tone(folder / "vocals.wav", 500)
         self.receipt(folder, {"vocals": {"file": "vocals.wav", "sha256": rec.file_sha256(v)}})
-        tone(v, 510)                                              # rewritten after the receipt
+        st = v.stat()
+        tone(v, 510)                                              # rewritten after the receipt, same size
+        os.utime(v, ns=(st.st_atime_ns, st.st_mtime_ns))          # and the same timestamp, as a fast rewrite can have
         r = cat.import_stems(self.db, self.tmp / "stems")
         self.assertEqual(r["imported"], 0)
         self.assertTrue(any("does not match" in s for s in r["skipped"]))
@@ -250,6 +252,14 @@ class Transcripts(Base):
         self.assertEqual([(c["value"], c["kind"]) for c in lines], [("Hello there.", "model_estimate")])
         self.assertEqual(cat.transcripts_of(self.db, sha)[0]["identity_basis"], "name + duration")
         self.assertEqual(cat.import_transcripts(self.db, self.tmp / "Archive")["imported"], 0)
+
+    def test_a_name_with_brackets_still_links(self):
+        # Review finding: glob read "[Live]" as a character class, so such a transcript was reported unlinked.
+        job = self.tmp / "Archive" / "Job-03"
+        tone(job / "draft" / "Song [Live].wav", 250)
+        rec.scan(self.db, job, kind="derived")
+        self.write(job, "Song [Live]", 0.5)
+        self.assertEqual(cat.import_transcripts(self.db, self.tmp / "Archive")["imported"], 1)
 
     def test_a_duration_mismatch_or_missing_audio_is_reported_unlinked(self):
         job = self.tmp / "Archive" / "Job-02"

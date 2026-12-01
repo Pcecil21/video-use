@@ -216,5 +216,22 @@ class SpecResolutionTests(unittest.TestCase):
         self.assertEqual(report["unresolved"], [str(stem)])
 
 
+class FreshHashTests(unittest.TestCase):
+    """The in-process hash cache is keyed by path, size, mtime and inode. A same-size rewrite inside one timer
+    tick keeps all four, so a check that must see the current bytes asks for a fresh hash (found 2026-12-01 when a
+    stem-receipt check passed a rewritten stem)."""
+
+    def test_fresh_hash_sees_a_same_size_same_mtime_rewrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = tone(Path(d) / "a.wav", 440)
+            old = rec.file_sha256(f)
+            st = f.stat()
+            tone(f, 660)
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+            self.assertEqual(rec.file_sha256(f), old)              # cached: what callers that tolerate it get
+            self.assertNotEqual(rec.file_sha256(f, fresh=True), old)
+            self.assertEqual(rec.file_sha256(f), rec.file_sha256(f, fresh=True))   # the cache is refreshed
+
+
 if __name__ == "__main__":
     unittest.main()

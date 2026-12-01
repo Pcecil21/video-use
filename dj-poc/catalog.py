@@ -34,13 +34,13 @@ Usage (DJ env python):
   python catalog.py list --kind original
   python catalog.py status
 """
+import glob
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import sys
-import time
 from contextlib import closing
 from pathlib import Path
 
@@ -70,8 +70,11 @@ class StoreCorrupt(ValueError):
     """A store file no longer matches the hash its analysis recorded."""
 
 
-def _now():
-    return time.strftime("%Y-%m-%dT%H:%M:%S")
+_now = rec._now
+
+
+def _settings_sha(settings):
+    return hashlib.sha256(json.dumps(settings or {}, sort_keys=True).encode()).hexdigest()
 
 
 def connect(db=None):
@@ -219,8 +222,7 @@ def record_analysis(db, recording, analyzer, version, settings, payload, source,
     Returns the analysis id. `payload_ref` names a row that already holds the payload (score-video tracks);
     otherwise the payload goes to the store."""
     rid = _rid(recording)
-    settings_json = json.dumps(settings or {}, sort_keys=True)
-    settings_sha = hashlib.sha256(settings_json.encode()).hexdigest()
+    settings_json, settings_sha = json.dumps(settings or {}, sort_keys=True), _settings_sha(settings)
     with closing(connect(db)) as c, c:
         _require(c, rid)
         row = c.execute("SELECT id FROM analyses WHERE recording=? AND analyzer=? AND version=? AND settings_sha=?",
@@ -231,15 +233,14 @@ def record_analysis(db, recording, analyzer, version, settings, payload, source,
         cur = c.execute("INSERT INTO analyses(recording, analyzer, version, settings, settings_sha, payload_sha256, payload_ref, "
                         "identity_basis, source, created) VALUES (?,?,?,?,?,?,?,?,?,?)",
                         (rid, analyzer, version, settings_json, settings_sha, psha, payload_ref, identity_basis, source, _now()))
-        _insert_claims(c, rid, cur.lastrowid, [x for x in _claims_from(payload)])
+        _insert_claims(c, rid, cur.lastrowid, _claims_from(payload))
         return cur.lastrowid
 
 
 def analysis_present(db, recording, analyzer, version, settings):
-    settings_sha = hashlib.sha256(json.dumps(settings or {}, sort_keys=True).encode()).hexdigest()
     with closing(connect(db)) as c:
         return c.execute("SELECT 1 FROM analyses WHERE recording=? AND analyzer=? AND version=? AND settings_sha=?",
-                         (_rid(recording), analyzer, version, settings_sha)).fetchone() is not None
+                         (_rid(recording), analyzer, version, _settings_sha(settings))).fetchone() is not None
 
 
 def load_payload(db, analysis_id):
@@ -354,7 +355,7 @@ def _import_one_draft_cache(db, f):
         # Oldest beat caches hold only [beats, downbeats]. The analysis cached beside them under the same
         # name/size key records which file that was; the size check below still applies.
         m = LEGACY_NAME.match(f.name)
-        sib = sorted(f.parent.glob(f"analysis_{m.group(2)}_{m.group(3)}*.json")) if m else []
+        sib = sorted(f.parent.glob(f"analysis_{glob.escape(m.group(2))}_{m.group(3)}*.json")) if m else []
         for s in sib:
             try:
                 sibling_ref = json.loads(s.read_text(encoding="utf-8")).get("file")
@@ -464,7 +465,7 @@ def record_stems(db, source, separator, stems, receipt=None, observations=None, 
             if not Path(path).is_file():
                 skipped.append(f"{name}: {path} is missing")
                 continue
-            if rec.file_sha256(path) != sha:
+            if rec.file_sha256(path, fresh=True) != sha:           # current bytes, not the in-process cache
                 skipped.append(f"{name}: {path} does not match its receipt")
                 continue
             _register_derived(c, path, sha, sid, f"stem '{name}' of {sid[:12]} by {separator}")
@@ -524,7 +525,7 @@ def import_transcripts(db, root, library=None):
                 continue
         payload = json.loads(t.read_text(encoding="utf-8"))
         job, want = t.parent.parent.parent, payload.get("audio_duration_secs")
-        cands = [p for d in (job / "draft", job, library) if d.is_dir() for p in d.glob(f"{t.stem}.*")
+        cands = [p for d in (job / "draft", job, library) if d.is_dir() for p in d.glob(f"{glob.escape(t.stem)}.*")
                  if p.suffix.lower() in rec.AUDIO_EXT]
         match, why = None, "no audio file with that name in the job folder or the library"
         for p in cands:

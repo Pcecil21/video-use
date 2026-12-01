@@ -64,11 +64,13 @@ def norm(path):
 _HASHES = {}
 
 
-def file_sha256(path):
+def file_sha256(path, fresh=False):
+    """SHA-256 of a file. `fresh=True` re-reads the bytes even on a cache hit: a same-size rewrite inside one
+    timestamp tick keeps path, size, mtime and inode, so a check that must see the current bytes asks for it."""
     p = Path(path)
     st = p.stat()
     key = (norm(p), st.st_size, st.st_mtime_ns, st.st_ino)       # st_ino: a replaced file is a new file
-    if key not in _HASHES:
+    if fresh or key not in _HASHES:
         with p.open("rb") as f:
             _HASHES[key] = hashlib.file_digest(f, "sha256").hexdigest()
     return _HASHES[key]
