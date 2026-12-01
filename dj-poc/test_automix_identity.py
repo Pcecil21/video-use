@@ -14,6 +14,9 @@ import automix
 import automix_draft as ad
 import automix_ratings as ar
 from test_automix_draft import clicks
+# analyze() and separate() record into the music catalog; these module hooks point it at a throwaway file so a
+# test run never writes the real catalog.
+from test_automix_draft import setUpModule, tearDownModule  # noqa: F401
 from test_automix_render import BEAT, SR, click_track, tone_bursts
 
 

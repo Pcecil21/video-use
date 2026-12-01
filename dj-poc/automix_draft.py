@@ -609,6 +609,28 @@ def _stems_valid(folder, sha, ident):
     return None
 
 
+def _to_catalog(what, record):
+    """Write what this draft learned into the music catalog (catalog.py), so later jobs find it.
+
+    A failure here prints one warning and the draft carries on: the JSON cache or stem manifest beside the draft
+    is already written, and `catalog.py import <folder>` reads it later."""
+    try:
+        import catalog
+        record(catalog, recordings.default_db())
+    except Exception as e:                                  # the catalog must never cost Pete a draft
+        print(f"warning: catalog not updated for {what}: {type(e).__name__}: {e}")
+
+
+def _catalog_stems(path, folder):
+    m = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+
+    def record(catalog, db):
+        catalog.register_file(db, path, "seen by automix draft")
+        catalog.record_stems(db, m["source_sha256"], m["separator"],
+                             {n: (folder / s["file"], s["sha256"]) for n, s in m["stems"].items()}, receipt=str(folder / "manifest.json"))
+    _to_catalog(f"stems of {Path(path).name}", record)
+
+
 def separate(path, tag, work, splitter=None):
     """Split a song into drums / bass / other / vocals, cached by content.
 
@@ -622,6 +644,7 @@ def separate(path, tag, work, splitter=None):
     folder = work / "stems" / f"{sha[:16]}-{hashlib.sha256(ident.encode()).hexdigest()[:8]}"
     found = _stems_valid(folder, sha, ident)
     if found:
+        _catalog_stems(path, folder)
         return found
     if folder.exists():
         folder.rename(folder.with_name(f"{folder.name}.invalid-{time.strftime('%Y%m%d-%H%M%S')}"))
@@ -641,6 +664,7 @@ def separate(path, tag, work, splitter=None):
         manifest["stems"][name] = {"file": f.name, "sha256": recordings.file_sha256(f)}
     (tmp / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")   # written last: marks completion
     tmp.rename(folder)
+    _catalog_stems(path, folder)
     return {n: folder / manifest["stems"][n]["file"] for n in STEM_NAMES}
 
 
@@ -683,6 +707,7 @@ def analyze(path, work, tracker=beat_track, target_period=None):
     cache = work / f"analysis_{sha[:16]}_{key}.json"
     hit = _read_cache(cache, source_sha256=sha, analyzer=ANALYZER_VERSION, tracker=tid, target_period=tp)
     if hit:
+        _catalog_analysis(path, hit, cache)
         return hit
     tcache = work / f"beats_{sha[:16]}_{hashlib.sha256(tid.encode()).hexdigest()[:8]}.json"
     got = _read_cache(tcache, source_sha256=sha, tracker=tid)
@@ -726,7 +751,21 @@ def analyze(path, work, tracker=beat_track, target_period=None):
            "tonic": tonic, "mode": mode,
            "source_sha256": sha, "analyzer": ANALYZER_VERSION, "tracker": tid, "target_period": tp}
     _write_atomic(cache, json.dumps(out))
+    _catalog_analysis(path, out, cache, beats={"source": str(path), "source_sha256": sha, "tracker": tid,
+                                               "beats": beats, "downbeats": downbeats}, beats_cache=tcache)
     return out
+
+
+def _catalog_analysis(path, an, cache, beats=None, beats_cache=None):
+    """Record one draft analysis (and its beats) under the same keys `catalog.py import` uses for the cache files,
+    so a later import of this job finds them already present."""
+    def record(catalog, db):
+        sha = catalog.register_file(db, path, "seen by automix draft")
+        catalog.record_analysis(db, sha, an["analyzer"], "draft-cache", {"tracker": an["tracker"], "target_period": an["target_period"]},
+                                an, source=str(cache))
+        if beats:
+            catalog.record_analysis(db, sha, beats["tracker"], "draft-cache", {}, beats, source=str(beats_cache))
+    _to_catalog(f"analysis of {Path(path).name}", record)
 
 
 def _bar_time(an, k):

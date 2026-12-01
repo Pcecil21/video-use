@@ -4,6 +4,9 @@ Each analysis step is tested on synthetic audio where the right answer is known,
 judgement that was made by hand (and sometimes made wrong) on 2026-11-29. The last test drafts a spec from
 three synthetic "songs", renders it, and requires the scorecard to pass. The beat tracker and the stem
 separator are stood in for, so the tests need only ffmpeg."""
+import contextlib
+import io
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,8 +16,27 @@ import soundfile as sf
 
 import automix
 import automix_draft as ad
+import catalog
+import recordings
 
 SR = 22050
+_CATALOG = {}
+
+
+def setUpModule():
+    # Drafts record into the music catalog. Point every test in this module at a throwaway catalog so the real
+    # one (%LOCALAPPDATA%\score-video\library.sqlite3) is never written by a test run.
+    _CATALOG["dir"] = tempfile.TemporaryDirectory()
+    _CATALOG["old"] = os.environ.get("DJ_LIBRARY_DB")
+    os.environ["DJ_LIBRARY_DB"] = str(Path(_CATALOG["dir"].name) / "library.sqlite3")
+
+
+def tearDownModule():
+    if _CATALOG["old"] is None:
+        os.environ.pop("DJ_LIBRARY_DB", None)
+    else:
+        os.environ["DJ_LIBRARY_DB"] = _CATALOG["old"]
+    _CATALOG["dir"].cleanup()
 
 
 def clicks(bpm, seconds, first_s=0.3, start_s=0.0, sr=SR, accent=4):
@@ -387,6 +409,9 @@ class EndToEndTests(unittest.TestCase):
             spec = ad.draft(d / "vocal_song.wav", d / "bed.wav", d / "drop.wav", d / "out", vocal_stem=d / "vocal_stem.wav",
                             tracker=fake_tracker, separator=fake_separator, kit=None)
             self.assertAlmostEqual(spec["bpm"], 120.0, delta=0.2)   # the drop song sets the tempo
+            db = recordings.default_db()                        # each song's analysis is now in the catalog
+            for f in ("vocal_song.wav", "bed.wav", "drop.wav"):
+                self.assertTrue(any(a["analyzer"] == ad.ANALYZER_VERSION for a in catalog.analyses(db, d / f)), f)
             self.assertGreaterEqual(len(spec["vocal"]["slots"]), 8)
             run_dir, card = automix.render(spec)
             self.assertTrue(card["passed"], automix.scorecard.format_card(card))
@@ -427,6 +452,57 @@ class AmbienceTests(unittest.TestCase):
         amb = ad.ambience_for(self.SEC, [[8, 24], [48, 64]], 108, texture="ocean")
         self.assertEqual(amb[0]["sample"], "ocean")
         self.assertEqual(amb[0]["bars"][0], [0, 24])
+
+
+class CatalogTests(unittest.TestCase):
+    """What a draft works out about a song is kept in the music catalog, so the next job finds it."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        x = clicks(120, 40)
+        sf.write(self.d / "song.wav", np.stack([x, x], 1), SR)
+        self.work = self.d / "draft"; self.work.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def tracker(path):
+        beats = np.arange(0, 39.9, 0.5)
+        return beats.tolist(), beats[::4].tolist()
+
+    def test_a_song_never_seen_before_is_registered_and_its_analysis_recorded_once(self):
+        db = recordings.default_db()
+        ad.analyze(self.d / "song.wav", self.work, tracker=self.tracker)
+        ad.analyze(self.d / "song.wav", self.work, tracker=self.tracker)          # cache hit: nothing new
+        names = sorted(a["analyzer"] for a in catalog.analyses(db, self.d / "song.wav"))
+        self.assertEqual(len(names), 2)                                          # the analysis and its beats
+        self.assertIn(ad.ANALYZER_VERSION, names)
+        self.assertEqual(catalog.facts(db, self.d / "song.wav")["kind"], "unclassified")
+        self.assertEqual(catalog.claims(db, self.d / "song.wav", "key")[0]["kind"], "model_estimate")
+
+    def test_a_broken_catalog_warns_and_the_draft_still_gets_its_analysis(self):
+        blocker = self.d / "not-a-folder"
+        blocker.write_text("x")
+        old = os.environ["DJ_LIBRARY_DB"]
+        os.environ["DJ_LIBRARY_DB"] = str(blocker / "library.sqlite3")
+        try:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                an = ad.analyze(self.d / "song.wav", self.work, tracker=self.tracker)
+        finally:
+            os.environ["DJ_LIBRARY_DB"] = old
+        self.assertAlmostEqual(an["bpm"], 120.0, delta=0.2)
+        self.assertIn("catalog not updated", out.getvalue())
+
+    def test_separated_stems_are_linked_to_their_song(self):
+        def splitter(src):
+            x, r = sf.read(src)
+            return {n: x * g for n, g in (("drums", 0.3), ("bass", 0.2), ("other", 0.5), ("vocals", 0.0))}, r
+        ad.separate(self.d / "song.wav", "song", self.work, splitter=splitter)
+        stems = catalog.stems_of(recordings.default_db(), self.d / "song.wav")
+        self.assertEqual(sorted(s["stem"] for s in stems), ["bass", "drums", "other", "vocals"])
 
 
 if __name__ == "__main__":
