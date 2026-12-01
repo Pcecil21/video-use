@@ -4,6 +4,13 @@
 *.pem
 *.key
 
+# This checkout normally ignores .claude. Only the project scoring skill ships.
+!/.claude/
+/.claude/*
+!/.claude/skills/
+/.claude/skills/*
+!/.claude/skills/score-video/
+
 # Python
 __pycache__/
 *.py[cod]
