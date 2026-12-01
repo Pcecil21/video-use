@@ -13,10 +13,10 @@ Nothing here can hear. The scorecard covers what can be measured. Taste comes on
 `draft` writes `<out_dir>\spec.json` and prints what it decided. With `--render` it renders and scores it straight away. Roles:
 
 - **Vocal song:** supplies the only lead vocal. It is never pitch-shifted.
-- **Bed song:** its quietest audible stretch sits under the verses.
-- **Drop song:** sets the tempo, so it is never time-stretched. Its longest loud run is the drop, the 8 bars before that are the build, and what follows is the outro.
+- **Bed song:** its quietest audible stretch sits under the verses. If that stretch contains singing, `draft` automatically replaces it with a vocal-free instrumental stem (`bed_instrumental.wav`); pure instrumental beds are left untouched.
+- **Drop song:** sets the tempo, so it is never time-stretched. Its longest loud run is the drop (and a second distinct on-grid loud run is used for Drop 2 when one exists), the 8 bars before each are the builds, and what follows is the outro.
 
-What it works out for each song: a constant tempo grid fitted to the onsets, the stretch where that grid measurably holds, which beat starts the bar, level per bar, key and tuning. Then it separates the drop song's stems (its own vocal is dropped, its drums are left unpitched), separates the vocal unless you pass `--vocal-stem`, finds the vocal phrases, and places them: the three loudest on the drops, the phrase sung just before each on the builds, the rest on the verses in sung order.
+What it works out for each song: a constant tempo grid fitted to the onsets, the stretch where that grid measurably holds, which beat starts the bar, level per bar, key and tuning. Then it separates the drop song's stems (its own vocal is dropped, its drums are left unpitched, and its key shift is matched on the drop's actual harmonic stems while avoiding destructive shifts beyond ±3 semitones when a close relative-key shift fits), separates the bed to strip any competing vocals, separates the vocal unless you pass `--vocal-stem`, finds the vocal phrases, and places them: the three loudest on the drops, the phrase sung just before each on the builds, the rest on the verses in sung order. Speech cuts clamp their lead-in and tail pads to the gap before neighbouring words so commentators or crowd shouts do not bleed in.
 
 ### Adding a spoken voice
 

@@ -58,6 +58,14 @@ class SectionTests(unittest.TestCase):
         levels = [-30] * 10 + [-22] * 8 + [-13.4] * 24 + [-27] * 12 + [-14] * 4
         self.assertEqual(ad.find_drop(levels), (18, 42))
 
+    def test_second_drop_finds_a_later_loud_run_with_build_space(self):
+        levels = [-24] * 15 + [-15] * 8 + [-13.2] * 17 + [-26] * 15 + [-14.5] * 8 + [-13.2] * 17
+        drums = [-40] * 23 + [-20.0] * 17 + [-40] * 23 + [-20.0] * 17
+        da, db_ = ad.find_drop(levels)
+        # Drum gating skips the loud drumless build (bars 55-62) and lands squarely on bar 63.
+        self.assertEqual(ad.find_second_drop(levels, db_, need=16, drum_levels=drums, drum_ref_db=-20.0), (63, 80))
+        self.assertIsNone(ad.find_second_drop(levels[:50], db_, need=16))
+
     def test_bed_window_is_the_quietest_stretch_that_is_not_silence(self):
         levels = [-70] * 6 + [-30] * 20 + [-18] * 30 + [-12] * 20
         start = ad.pick_bed(levels, need=16)
@@ -79,6 +87,18 @@ class KeyTests(unittest.TestCase):
         # the loudest notes to each other gave -6; the keys are one semitone apart.
         m83 = np.array([0.3, 0.5, 3.0, 0.2, 1.2, 0.2, 1.6, 1.4, 0.3, 2.6, 0.2, 1.0])
         self.assertEqual(ad.best_shift(m83, ad.scale_pcs(1, "major")), -1)
+
+    def test_shift_prefers_small_relative_shift_over_muddy_five_semitone_drop(self):
+        # Real case: ODESZA "A Moment Apart (Skyxan Remix)" drop (C minor) against Coldplay "The Scientist" (F major / D minor).
+        # Shifting +2 st puts C minor into D minor (relative minor of F major) instead of pulling the drop down -5 st.
+        odesza_drop = np.array([0.372, 0.129, 0.159, 0.362, 0.138, 0.336, 0.111, 0.382, 0.097, 0.081, 0.137, 0.066])
+        self.assertEqual(ad.best_shift(odesza_drop, ad.scale_pcs(5, "major")), 2)
+
+    def test_shift_prefers_upward_over_downward_on_equal_tie(self):
+        # All five black keys (Gb pentatonic) give 0.0 at 0 st and an exact 1.0 tie at +1 st and -1 st against C major;
+        # upward (+1 st) should win for brighter timbre.
+        c = np.zeros(12); c[[1, 3, 6, 8, 10]] = 1.0
+        self.assertEqual(ad.best_shift(c, ad.scale_pcs(0, "major")), 1)
 
     def test_scale_of_a_minor_key_is_its_relative_major(self):
         self.assertEqual(sorted(ad.scale_pcs(9, "minor")), sorted(ad.scale_pcs(0, "major")))
@@ -244,6 +264,20 @@ class SpeechTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ad.parse_pins("9.5-3.9@4")                                             # end before start
 
+    def test_pinned_speech_tails_are_clamped_before_the_next_word(self):
+        # Real case: Jordan lines followed within 60-220 ms by broadcast commentators bled into the fixed 0.35 s tail.
+        lines = [
+            {"start": 37.08, "end": 38.04, "text": "Winning has a price."},
+            {"start": 38.10, "end": 39.56, "text": "And here come the benches."},
+            {"start": 55.96, "end": 58.14, "text": "They didn't endure all the things that I endured."},
+            {"start": 58.36, "end": 60.30, "text": "Michael Jordan is down in pain."},
+        ]
+        pins = ad.parse_pins("37.08-38.04@48, 55.96-58.14@56")
+        slots = ad.resolve_pins(pins, bar_s=2.0, beat_s=0.5, lines=lines,
+                                pad_caps=(0.10, 0.35), pad_floors=(0.02, 0.02), pad_margins=(0.03, 0.04))
+        self.assertLess(slots[0]["end"] + slots[0]["pad_after_s"], 38.10)
+        self.assertLess(slots[1]["end"] + slots[1]["pad_after_s"], 58.36)
+
     def test_with_speech_the_singing_is_kept_to_the_drops(self):
         phrases = [{"start": 10.0 * i, "end": 10.0 * i + 3.0, "peak": float(i % 5), "offset_beats": 0.0} for i in range(12)]
         sections = ad.section_plan(24, 12)
@@ -356,6 +390,27 @@ class EndToEndTests(unittest.TestCase):
             self.assertGreaterEqual(len(spec["vocal"]["slots"]), 8)
             run_dir, card = automix.render(spec)
             self.assertTrue(card["passed"], automix.scorecard.format_card(card))
+
+    def test_bed_with_vocals_is_replaced_by_instrumental_stem(self):
+        sr = 22050
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            t = np.arange(sr * 10) / sr
+            pad = np.stack([0.2 * np.sin(2 * np.pi * 220 * t)] * 2, 1).astype(np.float32)
+            singer = np.stack([0.15 * np.sin(2 * np.pi * 440 * t)] * 2, 1).astype(np.float32)
+            zeros = np.zeros_like(pad)
+            orig = d / "bed.wav"; sf.write(orig, pad + singer, sr)
+            stems = {}
+            for name, sig in (("drums", zeros), ("bass", zeros), ("other", pad), ("vocals", singer)):
+                p = d / f"bed_{name}.wav"; sf.write(p, sig, sr); stems[name] = p
+            out, removed = ad.prepare_bed_file(orig, stems, 0.0, 10.0, d)
+            self.assertTrue(removed)
+            self.assertEqual(out.name, "bed_instrumental.wav")
+            # Pure instrumental bed (silent vocal stem) stays on the original file untouched.
+            sf.write(stems["vocals"], zeros, sr)
+            out2, removed2 = ad.prepare_bed_file(orig, stems, 0.0, 10.0, d)
+            self.assertFalse(removed2)
+            self.assertEqual(out2, orig)
 
 
 if __name__ == "__main__":

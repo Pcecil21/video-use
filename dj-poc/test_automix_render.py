@@ -116,6 +116,22 @@ class RenderTests(unittest.TestCase):
 
         self.assertLess(level(True), level(False) - 5.0)
 
+    def test_a_vocal_slot_can_reduce_its_reverb_and_delay_send(self):
+        # A dry rap verse (wet=0.0) should not leave a long reverb tail after the phrase ends.
+        base = json.loads(json.dumps(self.spec)); base["mix"]["hall_db"] = -6.0; base["mix"]["delay_db"] = -40.0; base["mix"]["ride"] = 0.0
+        base["beds"] = [{"sources": ["bed"], "lane": "drums", "at_bar": 0, "from_bar": 2, "bars": 8, "gain_db": 0.0}]
+
+        def tail_db(wet):
+            spec = json.loads(json.dumps(base)); spec["seed"] = 9 + int(wet * 10)
+            spec["vocal"]["slots"] = [{"at_bar": 1, "start": 5.0, "end": 6.0, "offset_beats": 0.0, "wet": wet}]
+            run_dir, _ = automix.render(spec)
+            vox, sr = sf.read(run_dir / "lane-vocals.wav")
+            # 1.2..2.2 s after bar 1 phrase ends (bar 1 = 2.0 s, phrase ends 3.0 s + 0.45 s pad = 3.45 s -> tail at 4.0..5.0 s)
+            seg = vox[int(4.0 * sr): int(5.0 * sr)]
+            return 10 * np.log10((seg ** 2).mean() + 1e-12)
+
+        self.assertLess(tail_db(0.0), tail_db(1.0) - 15.0)
+
     def test_a_slot_can_carry_its_own_lead_in_and_tail(self):
         # A held sung note needs its decay: a slot may ask for a longer tail than the default 0.45 s.
         spec = json.loads(json.dumps(self.spec)); spec["mix"]["hall_db"] = -17.0
@@ -156,6 +172,23 @@ class RenderTests(unittest.TestCase):
         quiet = lvl(14.6)
         self.assertGreater(lvl(2 * 4 * BEAT), 5 * quiet)      # speaker a on bar 2
         self.assertGreater(lvl(6 * 4 * BEAT), 5 * quiet)      # speaker b on bar 6
+
+    def test_speech_slot_honors_custom_tail_pad_to_prevent_bleed(self):
+        d = Path(self.tmp.name)
+        x = tone_bursts(20, starts=[2.0], length_s=1.0)
+        # Loud stray commentator burst 100 ms after the speaker finishes (would bleed into the default 0.35 s tail).
+        t = np.arange(int(0.6 * SR)) / SR
+        x[int(3.10 * SR): int(3.10 * SR) + len(t)] += 0.8 * np.sin(2 * np.pi * 880 * t)
+        sf.write(d / "talk_tight.wav", x, SR, subtype="FLOAT")
+        spec = json.loads(json.dumps(self.spec)); spec["mix"]["hall_db"] = -40.0; spec["mix"]["delay_db"] = -60.0
+        spec["sources"]["talk_tight"] = {"file": str(d / "talk_tight.wav"), "mono": True}
+        spec["speech"] = {"source": "talk_tight", "slots": [{"at_bar": 3, "start": 2.0, "end": 3.0, "pad_after_s": 0.04}]}
+        run_dir, _ = automix.render(spec)
+        vox, sr = sf.read(run_dir / "lane-vocals.wav")
+        # Speaker runs bar 3 (6.0 s) .. 7.0 s; commentator burst would land at 7.10..7.35 s if tail pad were ignored.
+        body = np.abs(vox[int(6.2 * sr): int(6.8 * sr)]).mean()
+        after = np.abs(vox[int(7.12 * sr): int(7.32 * sr)]).mean()
+        self.assertLess(after, body * 0.05)
 
     def test_a_failing_listening_scorer_cannot_lose_the_render(self):
         # Real case: the scorer crashed the process after the mix was written and before the run was logged.

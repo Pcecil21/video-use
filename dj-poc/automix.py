@@ -313,7 +313,7 @@ def render(spec, spec_path=None, listen=False):
     voc = voc - ess * (1 - db2lin(-0.6 * np.clip(env_db(ess, 1, 60) - env_db(voc, 1, 60) + 8.0, 0, 12)))   # de-ess
     e = env_db(voc, 8, 140)
     voc = voc * db2lin(-np.clip(e - np.percentile(e[e > act_thr], 50), 0, None) * (1 - 1 / vcfg["comp_ratio"]))
-    lead = np.zeros(N); far = np.zeros(N); placed = []       # far: lines heard from a distance (a tease before the feature)
+    lead = np.zeros(N); lead_wet = np.zeros(N); far = np.zeros(N); placed = []       # far: lines heard from a distance (a tease before the feature)
     for slot in vcfg["slots"]:
         # A slot may carry its own lead-in and tail (draft sets them from the space around each line), so a
         # held note keeps its decay and a cut never runs into the next words.
@@ -326,6 +326,7 @@ def render(spec, spec_path=None, listen=False):
             add(far, signal.sosfilt(butter("bandpass", [400, 2600]), clip), pos)
         else:
             add(lead, clip, pos)
+            add(lead_wet, clip, pos, gain=float(slot.get("wet", 1.0)))
         placed.append({"bar": slot["at_bar"], "kind": "vocal", "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
 
     # --- percussion, effects, ambience from the kit
@@ -383,6 +384,7 @@ def render(spec, spec_path=None, listen=False):
     ref = max(ref, -60.0)
     vgain = db2lin((ref + mix_cfg["vocal_over_bed_db"] - rms_db(lead[active])) + mix_cfg["ride"] * (np.maximum(back_env, -60.0) - ref))
     lead = lead * vgain
+    lead_wet = lead_wet * vgain
     far = far * vgain * db2lin(-8.0)                         # a distant line: quiet and narrow dry, mostly hall (below)
 
     # --- speech (optional): a spoken voice placed line by line, never stretched or pitched. It is levelled
@@ -395,7 +397,7 @@ def render(spec, spec_path=None, listen=False):
         for name in dict.fromkeys(slot.get("source", scfg["source"]) for slot in scfg["slots"]):
             ssrc = sources[name]
             sp = ssrc.audio if ssrc.audio.ndim == 1 else ssrc.audio.mean(1)
-            for sos in (butter("highpass", scfg["highpass_hz"]), biquad("peak", 250, 1.0, -2.0), biquad("peak", 3500, 1.0, 2.5)):
+            for sos in (butter("highpass", scfg["highpass_hz"]), biquad("peak", 250, 1.0, -2.0), biquad("peak", 3500, 1.0, 1.0)):
                 sp = signal.sosfilt(sos, sp)
             e = env_db(sp, 5, 120)
             sp = sp * db2lin(-np.clip(e - np.percentile(e[e > e.max() - 40], 50), 0, None) * (1 - 1 / scfg["comp_ratio"]))
@@ -403,9 +405,11 @@ def render(spec, spec_path=None, listen=False):
             for slot in scfg["slots"]:
                 if slot.get("source", scfg["source"]) != name:
                     continue
-                a = ssrc.at(slot["start"] - scfg["pad_before_s"]); b = ssrc.at(slot["end"] + scfg["pad_after_s"])
-                clip = edges(sp[max(a, 0):b], 0.03, 0.2)
-                pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(scfg["pad_before_s"] * ssrc.ratio * SR)
+                pb = slot.get("pad_before_s", scfg["pad_before_s"])
+                pa = slot.get("pad_after_s", scfg["pad_after_s"])
+                a = ssrc.at(slot["start"] - pb); b = ssrc.at(slot["end"] + pa)
+                clip = edges(sp[max(a, 0):b], min(0.03, pb), min(0.2, max(0.015, 0.8 * pa)))
+                pos = dst(slot["at_bar"], slot.get("offset_beats", 0.0)) - int(pb * ssrc.ratio * SR)
                 add(one, clip, pos)
                 placed.append({"bar": slot["at_bar"], "kind": "speech", "source": name,
                                "start_s": round(pos / SR, 2), "end_s": round((pos + len(clip)) / SR, 2)})
@@ -426,7 +430,7 @@ def render(spec, spec_path=None, listen=False):
     for p in placed:                                # the last 0.45 s of every phrase is thrown into the echo
         i1 = int(p["end_s"] * SR) - int(0.25 * SR); send[max(i1 - int(0.45 * SR), 0):i1] = 1.0
     send = signal.sosfiltfilt(butter("lowpass", 20, 1), send)
-    dl_in = signal.sosfilt(butter("bandpass", [400, 3000]), (lead + far + talk) * send)
+    dl_in = signal.sosfilt(butter("bandpass", [400, 3000]), (lead_wet + far + 0.55 * talk) * send)
     q = int(round(mix_cfg["delay_beats"] * beat * SR)); dly = np.zeros((N, 2))
     for tap in range(1, 8):
         g = mix_cfg["delay_feedback"] ** (tap - 1)
@@ -435,7 +439,7 @@ def render(spec, spec_path=None, listen=False):
         dly[tap * q:, tap % 2] += g * dl_in[: N - tap * q]
         dly[tap * q:, (tap + 1) % 2] += 0.3 * g * dl_in[: N - tap * q]
     dly = signal.sosfilt(butter("lowpass", 3500), dly, axis=0) * db2lin(mix_cfg["delay_db"])
-    vwet = reverb(lead + 3.0 * far + 0.45 * talk + 0.6 * dly.mean(1))      # speech gets less hall so the words stay clear
+    vwet = reverb(lead_wet + 3.0 * far + 0.45 * talk + 0.6 * dly.mean(1))      # speech gets less hall so the words stay clear
     vwet *= db2lin(rms_db(lead[active]) + mix_cfg["hall_db"] - rms_db(reverb(lead)[active]))
     throw = np.zeros((N, 2))
     for end in spec.get("hall_throws", []):         # last bar before `end` rings into the hall

@@ -134,6 +134,34 @@ def find_drop(levels, margin_db=3.0):
     return best
 
 
+def find_second_drop(levels, first_end, need, margin_db=3.0, drum_levels=None, drum_ref_db=None):
+    """(first bar, end bar) of a second distinct loud run at least 8 bars after `first_end`, or None.
+
+    When `drum_levels` and `drum_ref_db` are given, bars whose drums sit more than 5 dB below Drop 1's drums
+    are excluded so a loud, drumless riser before Drop 2 is not mistaken for the start of the drop."""
+    lv = np.asarray(levels, dtype=float)
+    if len(lv) < first_end + 8 + need:
+        return None
+    k = min(8, len(lv))
+    top = np.convolve(lv, np.ones(k) / k, mode="valid").max()
+    loud = lv >= top - margin_db
+    if drum_levels is not None and drum_ref_db is not None and drum_ref_db > -50.0:
+        dlv = np.asarray(drum_levels, dtype=float)
+        loud = loud & (dlv[:len(lv)] >= drum_ref_db - 5.0)
+    best, i = None, int(first_end) + 8
+    while i < len(loud):
+        if loud[i]:
+            j = i
+            while j < len(loud) and loud[j]:
+                j += 1
+            if j - i >= need and (best is None or j - i > best[1] - best[0]):
+                best = (i, j)
+            i = j
+        else:
+            i += 1
+    return best
+
+
 def pick_bed(levels, need):
     """Start bar of the quietest `need`-bar window in which every bar is audible (within 30 dB of the song's
     loud level), or None when there is no such window."""
@@ -174,11 +202,16 @@ def best_shift(src_chroma, scale):
 
     Scale membership is used, not a note-for-note match of the two songs' loudest notes: two songs in the same
     key often lean on different degrees, and matching those gave a 6-semitone shift where 1 was right. Shifts
-    within 0.02 of the best share count as ties, and the smallest shift wins a tie."""
+    beyond +-3 semitones carry a steeper penalty so a small relative-key shift (e.g. +2 st C minor -> D minor)
+    beats a muddy -5 st drop. Ties within 0.015 prefer the smallest shift, then upward over downward."""
     c = np.asarray(src_chroma, dtype=float)
-    share = {s: float(np.roll(c, s)[list(scale)].sum() / c.sum()) for s in range(-6, 7)}
-    top = max(share.values())
-    return min((s for s in share if share[s] >= top - 0.02), key=abs)
+    total = float(c.sum())
+    if total <= 0:
+        return 0
+    pen = lambda s: 0.004 * abs(s) + 0.015 * max(0, abs(s) - 3)
+    scores = {s: float(np.roll(c, s)[list(scale)].sum() / total) - pen(s) for s in range(-6, 7)}
+    top = max(scores.values())
+    return min((s for s in scores if scores[s] >= top - 0.015), key=lambda s: (abs(s), s < 0))
 
 
 def scale_pcs(tonic, mode):
@@ -300,7 +333,7 @@ def parse_pins(text):
     return out
 
 
-def resolve_pins(pins, bar_s, beat_s, lines=None, ratio=1.0):
+def resolve_pins(pins, bar_s, beat_s, lines=None, ratio=1.0, pad_caps=(0.35, 1.5), pad_floors=(0.1, 0.3), pad_margins=(0.1, 0.15)):
     """Turn pins into slots: work out where an "ends before bar" line must start, and give each cut the lead-in
     and tail the words around it allow (from the transcript when there is one)."""
     out = []
@@ -313,8 +346,8 @@ def resolve_pins(pins, bar_s, beat_s, lines=None, ratio=1.0):
         if lines:
             import automix_words
             before, after = automix_words.neighbours(lines, pin["start"], pin["end"])
-            s["pad_before_s"] = round(min(0.35, max(0.1, before - 0.1)), 2)
-            s["pad_after_s"] = round(min(1.5, max(0.3, after - 0.15)), 2)
+            s["pad_before_s"] = round(min(pad_caps[0], max(pad_floors[0], before - pad_margins[0])), 2)
+            s["pad_after_s"] = round(min(pad_caps[1], max(pad_floors[1], after - pad_margins[1])), 2)
         out.append(s)
     return out
 
@@ -602,6 +635,65 @@ def _bar_time(an, k):
     return an["offset"] + an["period"] * (an["downbeat_index"] + 4 * k)
 
 
+def _block_p95_db(x, sr, block_s=0.5):
+    """95th-percentile block RMS in dB: catches vocals even when they only appear in part of an excerpt."""
+    mono = x if x.ndim == 1 else x.mean(1)
+    hop = max(int(block_s * sr), 1)
+    n = len(mono) // hop
+    if n == 0:
+        return -120.0
+    p = (mono[:n * hop].reshape(n, hop) ** 2).mean(1)
+    return float(10 * np.log10(np.percentile(p, 95) + 1e-12))
+
+
+def prepare_bed_file(bed_path, stems, t0, t1, work, threshold_db=-18.0):
+    """Use a vocal-free instrumental stem for the bed when its excerpt contains audible singing; leave pure
+    instrumental beds untouched so they keep their native audio."""
+    v_info = sf.info(stems["vocals"])
+    sr = v_info.samplerate
+    a, b = max(0, int(t0 * sr)), min(v_info.frames, int(t1 * sr))
+    if b <= a:
+        a, b = 0, v_info.frames
+    voc = sf.read(stems["vocals"], start=a, stop=b, dtype="float32", always_2d=True)[0]
+    inst_seg = sum(sf.read(stems[k], start=a, stop=b, dtype="float32", always_2d=True)[0] for k in ("drums", "bass", "other"))
+    if _block_p95_db(voc, sr) <= _block_p95_db(inst_seg, sr) + threshold_db:
+        return Path(bed_path), False
+    out = work / "bed_instrumental.wav"
+    if not out.exists() or any(Path(stems[k]).stat().st_mtime > out.stat().st_mtime for k in ("drums", "bass", "other")):
+        full = sum(sf.read(stems[k], dtype="float32", always_2d=True)[0] for k in ("drums", "bass", "other"))
+        sf.write(out, full, sr, subtype="FLOAT")
+    return out, True
+
+
+def _stem_chroma(paths, t0, t1, tuning_cents=0.0):
+    """Average chroma of summed harmonic stems over [t0, t1] so key shifts match the actual chords and bass."""
+    info = sf.info(paths[0])
+    sr = info.samplerate
+    a, b = max(0, int(t0 * sr)), min(info.frames, int(t1 * sr))
+    if b - a < sr:
+        return None
+    y = sum(sf.read(p, start=a, stop=b, dtype="float64", always_2d=True)[0].mean(1) for p in paths)
+    if float(np.mean(y ** 2)) < 1e-10:
+        return None
+    if sr != AN_SR:
+        y = librosa.resample(y, orig_sr=sr, target_sr=AN_SR)
+    return librosa.feature.chroma_cqt(y=y, sr=AN_SR, hop_length=512, tuning=tuning_cents / 100.0).mean(1)
+
+
+def _clamp_speech_pads(slots, lines_by_source):
+    """Bound every speech cut's lead-in and tail to the gap before its neighbouring words so commentators or
+    crowd shouts right after a line do not bleed into the default 0.35 s tail."""
+    import automix_words
+    for s in slots:
+        src = s.get("source", "speech")
+        lines = lines_by_source.get(src)
+        if not lines or ("pad_before_s" in s and "pad_after_s" in s):
+            continue
+        before, after = automix_words.neighbours(lines, s["start"], s["end"])
+        s.setdefault("pad_before_s", round(min(0.10, max(0.02, before - 0.03)), 2))
+        s.setdefault("pad_after_s", round(min(0.35, max(0.02, after - 0.04)), 2))
+
+
 # ------------------------------------------------------------------ the draft
 def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_track, separator=separate, kit=DEFAULT_KIT, log=print,
           speech=None, exclude_speech=(), hooks=None, speech2=None, speech_pins=None, speech2_pins=None, separate_speech=(), vocal_pins=None):
@@ -640,26 +732,62 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
     bk = k + ba
     lvl = lambda a, n: float(np.mean(b["levels_db"][a - b["first_bar"]: a - b["first_bar"] + n]))
     verse2_gain = round(float(np.clip(lvl(bk + 8, 16) - lvl(bk + second_from, 16), -6.0, 3.0)), 1)   # keep verse 2 as soft as verse 1
+    bed_t0 = max(_bar_time(b, bk) - 3.0, 0.0); bed_t1 = min(_bar_time(b, bk + max(second_from + 18, 26)) + 3.0, b["duration"])
 
-    # --- key and tuning: vocal is the reference and is never pitched
-    def shift(an):
-        st = best_shift(np.array(an["chroma"]), scale_pcs(v["tonic"], v["mode"]))
-        cents = v["tuning_cents"] - an["tuning_cents"]
-        return round(st + (cents / 100 if abs(cents) > 8 else 0.0), 2)
-    drop_st, bed_st = shift(d), shift(b)
-
-    # --- stems
+    # --- stems (drop and bed separated before key matching so harmony is measured on the actual backing stems)
     log("separating drop song stems ..."); ds = separator(Path(drop), "drop", work)
+    log("separating bed song stems ..."); bs = separator(Path(bed), "bed", work)
+    bed_file, bed_vocal_removed = prepare_bed_file(bed, bs, bed_t0, bed_t1, work)
     if vocal_stem is None:
         log("separating vocal ..."); vocal_stem = separator(Path(vocal), "vocal", work)["vocals"]
+
+    # --- optional second drop: use the drop song's own second drop when one exists and holds the same grid
+    da2 = da
+    dd_full, dd_sr = sf.read(ds["drums"], dtype="float32", always_2d=True)
+    dd_mono = dd_full.mean(1)
+    bar_n = int(round(4 * d["period"] * dd_sr))
+    drum_bars = []
+    for bk_i in range(f0, f0 + len(lv)):
+        s0 = max(0, int(round(_bar_time(d, bk_i) * dd_sr)))
+        seg_d = dd_mono[s0: s0 + bar_n]
+        drum_bars.append(float(10 * np.log10(np.mean(seg_d ** 2) + 1e-12)) if len(seg_d) else -120.0)
+    d1_drum_ref = float(np.median(drum_bars[da - f0: db_ - f0])) if db_ > da else -120.0
+    cand2 = find_second_drop(lv, db_ - f0, d2, drum_levels=drum_bars, drum_ref_db=d1_drum_ref)
+    if cand2 is not None:
+        import automix_scorecard as scorecard
+        c_da2 = cand2[0] + f0
+        t2_a, t2_b = _bar_time(d, c_da2), _bar_time(d, c_da2 + d2)
+        if t2_b <= len(dd_mono) / dd_sr:
+            dd_seg = dd_mono[int(t2_a * dd_sr): int(t2_b * dd_sr)]
+            lock2 = scorecard.grid_lock(dd_seg, dd_sr, d["period"], 0.0, len(dd_seg) / dd_sr,
+                                        offset_s=(d["offset"] - t2_a) % d["period"])
+            if abs(lock2["best_shift_ms"]) <= 25.0:
+                da2 = c_da2
+
+    # --- key and tuning: vocal is the reference and is never pitched
+    def shift(an, chroma_override=None):
+        chroma = chroma_override if chroma_override is not None else np.array(an["chroma"])
+        st = best_shift(chroma, scale_pcs(v["tonic"], v["mode"]))
+        cents = v["tuning_cents"] - an["tuning_cents"]
+        return round(st + (cents / 100 if abs(cents) > 8 else 0.0), 2)
+
+    drop_chroma = _stem_chroma([ds["other"], ds["bass"]], _bar_time(d, da), _bar_time(d, db_), d["tuning_cents"])
+    bed_chroma = _stem_chroma([bs["other"], bs["bass"]], bed_t0, bed_t1, b["tuning_cents"]) if bed_vocal_removed else None
+    drop_st, bed_st = shift(d, drop_chroma), shift(b, bed_chroma)
+
     vx, vsr = sf.read(vocal_stem, always_2d=True)
     phrases = find_phrases(vx.mean(1), vsr, gap_s=0.8)    # a sung line runs through its breaths
     for p in phrases:
         p["offset_beats"] = phrase_offset_beats(p["start"], v["period"], v["offset"], v["downbeat_index"])
+    if speech is not None:
+        files = {"speech": speech, "speech2": speech2}
+        for tag in separate_speech:                       # a speech with music under it: keep only the voice
+            log(f"separating {tag} from its music ..."); files[tag] = separator(Path(files[tag]), tag, work)["vocals"]
+        speech, speech2 = files["speech"], files["speech2"]
     import automix_words
     words_dir = out_dir / "words"
-    originals = {"vox": (vocal_stem, vocal), "speech": (speech,), "speech2": (speech2,)}   # names a transcript may carry
-    lines_of = {k: automix_words.load_lines(words_dir, *v) for k, v in originals.items()}
+    originals = {"vox": (vocal_stem, vocal), "speech": (speech, given["speech"]), "speech2": (speech2, given["speech2"])}
+    lines_of = {k: automix_words.load_lines(words_dir, *vals) for k, vals in originals.items()}
     if vocal_pins:                                        # a producer chose the sung lines by their words
         slots = resolve_pins(vocal_pins, bar_s, beat, lines=lines_of["vox"], ratio=ratio)
     elif locked:
@@ -668,25 +796,29 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
         slots = plan_float(phrases, sections, bar_s, beat, hooks=hooks, exclude=exclude, verses=speech is None)
     speech_slots = []
     if speech is not None:                                # spoken voices: grouped into lines, placed unstretched
-        files = {"speech": speech, "speech2": speech2}
-        for tag in separate_speech:                       # a speech with music under it: keep only the voice
-            log(f"separating {tag} from its music ..."); files[tag] = separator(Path(files[tag]), tag, work)["vocals"]
-        speech, speech2 = files["speech"], files["speech2"]
-
         def spoken(path):
             sx, ssr = librosa.load(path, sr=16000, mono=True)
-            return group_lines(find_phrases(sx, ssr), max_s=3.3 * bar_s, long_s=7.2 * bar_s)
+            raw = find_phrases(sx, ssr)
+            return group_lines(raw, max_s=3.3 * bar_s, long_s=7.2 * bar_s), raw
 
-        auto = plan_speech(spoken(speech) if not speech_pins else [], sections, bar_s, exclude_speech,
-                           second=spoken(speech2) if speech2 and not speech2_pins else None, sung_build=not locked) \
+        sp_lines, sp_raw = spoken(speech) if not speech_pins else ([], None)
+        sp2_lines, sp2_raw = spoken(speech2) if speech2 and not speech2_pins else ([], None)
+        if lines_of["speech"] is None and sp_raw is None:
+            sx, ssr = librosa.load(speech, sr=16000, mono=True)
+            sp_raw = find_phrases(sx, ssr, gap_s=0.10, min_s=0.08)
+        if speech2 and lines_of["speech2"] is None and sp2_raw is None:
+            sx, ssr = librosa.load(speech2, sr=16000, mono=True)
+            sp2_raw = find_phrases(sx, ssr, gap_s=0.10, min_s=0.08)
+        auto = plan_speech(sp_lines, sections, bar_s, exclude_speech, second=sp2_lines or None, sung_build=not locked) \
             if not (speech_pins and (speech2_pins or not speech2)) else []
         if speech_pins and speech2 and not speech2_pins:  # first speaker pinned, second automatic
-            auto = [s for s in plan_speech(spoken(speech2)[:1], sections, bar_s, exclude_speech, second=spoken(speech2), sung_build=True)
+            auto = [s for s in plan_speech(sp2_lines[:1], sections, bar_s, exclude_speech, second=sp2_lines, sung_build=True)
                     if s["source"] == "speech2"]
-        speech_slots = ([dict(s, source="speech") for s in resolve_pins(speech_pins or [], bar_s, beat)] + auto
-                        + [dict(s, source="speech2") for s in resolve_pins(speech2_pins or [], bar_s, beat)])
-        for s in speech_slots:                            # speech pads are fixed in the renderer; these keys are for sung cuts
-            s.pop("pad_before_s", None); s.pop("pad_after_s", None)
+        sp_pad_kw = dict(pad_caps=(0.10, 0.35), pad_floors=(0.02, 0.02), pad_margins=(0.03, 0.04))
+        speech_slots = ([dict(s, source="speech") for s in resolve_pins(speech_pins or [], bar_s, beat, lines=lines_of["speech"], **sp_pad_kw)]
+                        + auto
+                        + [dict(s, source="speech2") for s in resolve_pins(speech2_pins or [], bar_s, beat, lines=lines_of["speech2"], **sp_pad_kw)])
+        _clamp_speech_pads(speech_slots, {"speech": lines_of["speech"] or sp_raw, "speech2": lines_of["speech2"] or sp2_raw})
         speech_slots.sort(key=lambda s: (s["at_bar"], s["offset_beats"]))
         if not speech_slots:
             raise ValueError(f"{Path(speech).name}: no spoken lines found")
@@ -698,11 +830,11 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
             {"sources": ["bed"], "lane": "music", "at_bar": sec["verse 2"][0], "from_bar": bk + second_from, "bars": 17.5,
              "gain_db": verse2_gain, "fade_out_bars": 1.5}]
     for src, lane in (("drop_other", "music"), ("drop_bass", "bass"), ("drop_drums", "drums")):
-        for name in ("build 1", "build 2"):
-            beds.append({"sources": [src], "lane": lane, "at_bar": sec[name][0], "from_bar": da - 8, "bars": 8,
-                         "gain_db": [-7.0, -1.0], "stop_last_beats": 2.0})
+        for name, from_d in (("build 1", da), ("build 2", da2)):
+            beds.append({"sources": [src], "lane": lane, "at_bar": sec[name][0], "from_bar": from_d - 8, "bars": 8,
+                         "gain_db": [-11.0, -4.0], "stop_last_beats": 2.0})
         beds.append({"sources": [src], "lane": lane, "at_bar": sec["drop 1"][0], "from_bar": da, "bars": d1})
-        beds.append({"sources": [src], "lane": lane, "at_bar": sec["drop 2"][0], "from_bar": da, "bars": d2})
+        beds.append({"sources": [src], "lane": lane, "at_bar": sec["drop 2"][0], "from_bar": da2, "bars": d2, "gain_db": 0.8})
         if "outro" in sec:
             beds.append({"sources": [src], "lane": lane, "at_bar": sec["outro"][0], "from_bar": db_, "bars": sec["outro"][1] - sec["outro"][0],
                          "gain_db": 3.0 if src == "drop_other" else 0.0})
@@ -711,7 +843,13 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
                      "bars": sec["coda"][1] - sec["coda"][0] + 1.5, "fade_in_bars": 1, "fade_out_bars": 3})
 
     grid = lambda an: {"beat_s": an["period"], "offset_s": an["offset"], "downbeat_index": an["downbeat_index"]}
-    bed_t0 = max(_bar_time(b, bk) - 3.0, 0.0); bed_t1 = min(_bar_time(b, bk + max(second_from + 18, 26)) + 3.0, b["duration"])
+    has_speech = speech is not None
+    drop_rms, bed_rms = (-13.5, -24.0) if has_speech else (-15.0, -22.0)
+    mix_cfg = {"vocal_over_bed_db": 8.5 if has_speech else 9.0, "ride": 0.75, "ride_ref_bars": sec["verse 1"],
+               "hall_db": -11.0, "delay_db": -12.5 if has_speech else -7.0, "hall_rt_s": 3.8,
+               "bed_hall_send": {"bed": 0.10}}
+    if has_speech:
+        mix_cfg["delay_feedback"] = 0.44
     spec = {
         "name": f"{Path(vocal).stem[:24]} x {Path(bed).stem[:24]} x {Path(drop).stem[:24]}",
         "out_dir": str(out_dir), "bpm": round(60.0 / beat, 4), "beats_per_bar": 4, "bars": n_bars, "tail_s": 8.0, "target_lufs": -12.0, "seed": 5,
@@ -719,24 +857,26 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
         "sections": sections,
         "sources": {
             "vox": {"file": str(vocal_stem), "mono": True, **({"beat_s": v["period"], "offset_s": v["offset"]} if locked else {})},
-            "bed": {"file": str(bed), **grid(b), "pitch_st": bed_st, "excerpt": [round(bed_t0, 2), round(bed_t1, 2)], "gain_db": -3.0,
+            "bed": {"file": str(bed_file), **grid(b), "pitch_st": bed_st, "excerpt": [round(bed_t0, 2), round(bed_t1, 2)], "gain_db": -3.0,
                     "check_grid": b["steady_s"]},
             "drop_other": {"file": str(ds["other"]), **grid(d), "pitch_st": drop_st, "gain_db": -3.0},
             "drop_bass": {"file": str(ds["bass"]), **grid(d), "pitch_st": drop_st, "gain_db": -3.0, "mono": True},
             "drop_drums": {"file": str(ds["drums"]), **grid(d), "gain_db": -3.0, "check_grid": d["steady_s"]},   # drums are never pitched
         },
-        "levels": [{"sources": ["drop_other", "drop_drums", "drop_bass"], "ref_bars": [da + min(4, (db_ - da) // 4), min(da + 20, db_)], "rms_db": -15.0},
-                   {"sources": ["bed"], "ref_bars": [bk + 8, bk + 24], "rms_db": -22.0}],
+        "levels": [{"sources": ["drop_other", "drop_drums", "drop_bass"], "ref_bars": [da + min(4, (db_ - da) // 4), min(da + 20, db_)], "rms_db": drop_rms},
+                   {"sources": ["bed"], "ref_bars": [bk + 8, bk + 24], "rms_db": bed_rms}],
         "beds": beds,
         "vocal": {"source": "vox", "slots": slots},
         "hall_throws": [sec["verse 2"][0]] + [sec[k][0] for k in ("outro", "coda") if k in sec],
-        "mix": {"vocal_over_bed_db": 9.0, "ride": 0.75, "ride_ref_bars": sec["verse 1"], "hall_db": -11.0, "delay_db": -7.0, "hall_rt_s": 3.8,
-                "bed_hall_send": {"bed": 0.10}},
-        "tunables": {"mix.vocal_over_bed_db": [5.0, 13.0], "mix.hall_db": [-17.0, -5.0], "mix.delay_db": [-13.0, -1.0],
+        "mix": mix_cfg,
+        "tunables": {"mix.vocal_over_bed_db": [5.0, 13.0], "mix.hall_db": [-17.0, -5.0],
+                     "mix.delay_db": [-18.0, -6.0] if has_speech else [-13.0, -1.0],
                      "mix.ride": [0.35, 1.0], "mix.hall_rt_s": [2.2, 5.4]},
         "notes": {"drafted_from": {"vocal": str(vocal), "bed": str(bed), "drop": str(drop)},
-                  "vocal_key": v["key"], "drop_shift_st": drop_st, "bed_shift_st": bed_st,
-                  "drop_bars": [da, db_], "bed_from_bar": bk, "vocal_stretch": round(ratio, 4), "vocal_beat_locked": locked, "vocal_plan": "bar-locked" if locked else "floating: tease, build, coda", "bed_stretch": round(beat / b["period"], 4)},
+                  "vocal_key": v["key"], "drop_shift_st": drop_st, "bed_shift_st": bed_st, "bed_vocal_removed": bed_vocal_removed,
+                  "drop_bars": [da, db_], **({"drop2_bars": [da2, da2 + d2]} if da2 != da else {}),
+                  "bed_from_bar": bk, "vocal_stretch": round(ratio, 4), "vocal_beat_locked": locked,
+                  "vocal_plan": "bar-locked" if locked else "floating: tease, build, coda", "bed_stretch": round(beat / b["period"], 4)},
     }
     if speech is not None:
         spec["sources"]["speech"] = {"file": str(speech), "mono": True}
@@ -749,13 +889,16 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
         calm = verses + ([sec["coda"]] if "coda" in sec else [])     # heartbeat sections
         sixteenths = lambda ov: [[bt + o, vel] for bt in range(4) for o, vel in ov]
         late = [[a + 4, z] for a, z in verses]              # shaker joins 4 bars into each verse
+        if drops[1][1] - drops[1][0] >= 16:                 # extra momentum on the back half of drop 2
+            late.append([drops[1][0] + 8, drops[1][1]])
+        drop_claps = [[a + 8, z] if z - a >= 16 else [a, z] for a, z in drops]
         spec["kit"] = str(kit)
         spec["kit_tuning"] = {"frame": round(note_in_range(v["tonic"], 60, 125), 2), "impact": round(note_in_range((v["tonic"] + 7) % 12, 40, 75), 2)}
         spec["percussion"] = [
             {"sample": "frame", "bars": [[4, calm[0][1]]] + calm[1:], "beats": [[0.0, 1.0], [1.5, 0.55]], "gain": 0.085, "hall": 0.07, "jitter_ms": 3},
             {"sample": "shaker_down", "bars": late, "beats": sixteenths([(0.0, 0.7), (0.5, 1.0)]), "gain": 0.028, "vel_random": 0.3, "jitter_ms": 3},
             {"sample": "shaker_up", "bars": late, "beats": sixteenths([(0.25, 0.45), (0.75, 0.5)]), "gain": 0.028, "vel_random": 0.3, "jitter_ms": 3},
-            {"sample": "claps", "bars": drops, "beats": [[1.0, 1.0], [3.0, 1.0]], "gain": 0.20, "hall": 0.10, "jitter_ms": 2},
+            {"sample": "claps", "bars": drop_claps, "beats": [[1.0, 1.0], [3.0, 1.0]], "gain": 0.07, "hall": 0.08, "jitter_ms": 2},
             {"sample": "tambourine", "bars": drops, "bar_mod": [8, 7], "beats": [[3.0, 1.0]], "gain": 0.12},
         ] + [{"kind": "roll", "sample": "shaker_roll", "at_bar": a - 2, "bars": 2, "gain": 0.11} for a, _ in drops]
         spec["events"] = [e for a, _ in drops for e in (
@@ -768,8 +911,6 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
                             {"sample": "chime_slow_down", "loop": False, "at_bars": [0], "gain": 0.035},
                             {"sample": "chime_down", "loop": False, "at_bars": [sec["verse 2"][0]], "gain": 0.05}]
     (out_dir / "spec.json").write_text(json.dumps(spec, indent=1))
-    # A transcript may be named after the original recording or after the separated voice: both share one timeline.
-    lines_of.update({k: automix_words.load_lines(words_dir, spec["sources"][k]["file"], given[k]) for k in given if k in spec["sources"]})
     if any(lines_of.values()):                            # some voices have been transcribed: write the words down
         (out_dir / "lyric_sheet.md").write_text(automix_words.lyric_sheet(spec, lines_of), encoding="utf-8")
     return spec
@@ -780,8 +921,11 @@ def describe(spec):
     n = spec["notes"]
     lines = [f"tempo {spec['bpm']:.2f} BPM (from the drop song); vocal song key {n['vocal_key']}"
              + ("" if n.get("vocal_beat_locked", True) else "; the vocal's tempo is too far from the mix, so it is left at its own speed"),
-             f"vocal stretched x{n['vocal_stretch']}, bed x{n['bed_stretch']}; bed shifted {n['bed_shift_st']:+} st, drop {n['drop_shift_st']:+} st",
-             f"drop = bars {n['drop_bars'][0]}-{n['drop_bars'][1]} of the drop song; bed starts at its bar {n['bed_from_bar']}",
+             f"vocal stretched x{n['vocal_stretch']}, bed x{n['bed_stretch']}; bed shifted {n['bed_shift_st']:+} st"
+             + (" (vocals removed)" if n.get("bed_vocal_removed") else "") + f", drop {n['drop_shift_st']:+} st",
+             f"drop = bars {n['drop_bars'][0]}-{n['drop_bars'][1]}"
+             + (f" / drop 2 = bars {n['drop2_bars'][0]}-{n['drop2_bars'][1]}" if "drop2_bars" in n else "")
+             + f" of the drop song; bed starts at its bar {n['bed_from_bar']}",
              "sections: " + " | ".join(f"{s['name']} {s['bars'][0]}-{s['bars'][1]}" for s in spec["sections"]),
              "vocal phrases placed (mix bar <- time in the vocal song). Draft cannot read lyrics: check these, and"
              " re-run with --skip <time> for any line you do not want:"]
