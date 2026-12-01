@@ -798,9 +798,26 @@ def _clamp_speech_pads(slots, lines_by_source):
 
 
 # ------------------------------------------------------------------ the draft
+def ambience_for(sec, verses, n_bars, texture=None):
+    """Background texture under the quiet sections, only when a song asks for it.
+
+    Until 2026-12-01 every drafted song got an ocean-drum bed and chimes (copied from the Al Green "saudade"
+    remix, where Pete asked for that feeling). Pete noticed every song opened with waves. A texture belongs to
+    one song's mood, so the default is none."""
+    if texture is None:
+        return []
+    if texture != "ocean":
+        raise ValueError(f"unknown ambience texture {texture!r}; known: 'ocean'")
+    quiet = [[0, verses[0][1]], verses[1]] + [[sec[k][0], n_bars + 3] for k in ("outro", "coda") if k in sec]
+    return [{"sample": "ocean", "bars": quiet, "rms_db": -40.0},
+            {"sample": "chime_slow_down", "loop": False, "at_bars": [0], "gain": 0.035},
+            {"sample": "chime_down", "loop": False, "at_bars": [sec["verse 2"][0]], "gain": 0.05}]
+
+
 def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_track, separator=separate, kit=DEFAULT_KIT, log=print,
-          speech=None, exclude_speech=(), hooks=None, speech2=None, speech_pins=None, speech2_pins=None, separate_speech=(), vocal_pins=None):
-    """Analyze three songs and return an automix spec (also written to <out_dir>/spec.json)."""
+          speech=None, exclude_speech=(), hooks=None, speech2=None, speech_pins=None, speech2_pins=None, separate_speech=(), vocal_pins=None, ambience=None):
+    """Analyze three songs and return an automix spec (also written to <out_dir>/spec.json).
+    `ambience`: None (default) adds no background texture; "ocean" adds the ocean-drum bed and chimes."""
     out_dir = Path(out_dir); work = out_dir / "draft"; work.mkdir(parents=True, exist_ok=True)
     given = {"speech": speech, "speech2": speech2}          # the files as passed in, before any voice separation
     log("analyzing drop song ..."); d = analyze(drop, work, tracker)
@@ -1009,10 +1026,7 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
             {"sample": "impact", "bar": a, "gain": 0.60})]
         spec["events"] += [{"sample": "crash_soft", "bar": a + 8 * i, "gain": 0.16} for a, z in drops for i in range(1, (z - a) // 8)]
         spec["events"] += [{"sample": "crash", "bar": z, "gain": 0.20} for _, z in drops if z < n_bars]
-        quiet = [[0, verses[0][1]], verses[1]] + [[sec[k][0], n_bars + 3] for k in ("outro", "coda") if k in sec]
-        spec["ambience"] = [{"sample": "ocean", "bars": quiet, "rms_db": -40.0},
-                            {"sample": "chime_slow_down", "loop": False, "at_bars": [0], "gain": 0.035},
-                            {"sample": "chime_down", "loop": False, "at_bars": [sec["verse 2"][0]], "gain": 0.05}]
+        spec["ambience"] = ambience_for(sec, verses, n_bars, texture=ambience)
     (out_dir / "spec.json").write_text(json.dumps(spec, indent=1))
     if any(lines_of.values()):                            # some voices have been transcribed: write the words down
         (out_dir / "lyric_sheet.md").write_text(automix_words.lyric_sheet(spec, lines_of), encoding="utf-8")

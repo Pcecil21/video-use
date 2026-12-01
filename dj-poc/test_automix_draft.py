@@ -413,5 +413,21 @@ class EndToEndTests(unittest.TestCase):
             self.assertEqual(out2, orig)
 
 
+
+class AmbienceTests(unittest.TestCase):
+    """Pete, 2026-12-01: "Why does every song start with what sounds like waves?" The ocean-drum bed from the
+    Al Green saudade remix had been copied into the draft template, so every drafted song opened with it."""
+
+    SEC = {"intro": [0, 8], "verse 1": [8, 24], "verse 2": [48, 64], "outro": [96, 108]}
+
+    def test_a_drafted_song_gets_no_ambience_unless_it_is_asked_for(self):
+        self.assertEqual(ad.ambience_for(self.SEC, [[8, 24], [48, 64]], 108), [])
+
+    def test_the_ocean_texture_is_still_available_when_a_song_calls_for_it(self):
+        amb = ad.ambience_for(self.SEC, [[8, 24], [48, 64]], 108, texture="ocean")
+        self.assertEqual(amb[0]["sample"], "ocean")
+        self.assertEqual(amb[0]["bars"][0], [0, 24])
+
+
 if __name__ == "__main__":
     unittest.main()
