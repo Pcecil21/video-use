@@ -161,13 +161,24 @@ Install: `uv pip install --python "$env:LOCALAPPDATA\dj-mix\venv\Scripts\python.
 
 `automix_kit_vcsl.json` is the kit of CC0 VCSL samples downloaded on this machine.
 
+## Identity and reproducibility
+
+A recording is its content (SHA-256), not its path. Since 2026-12-01:
+
+- **Run IDs** (12 hex characters, `automix.render_id`) cover the spec settings, the bytes of every source and kit sample, the `automix.py` code, the ffmpeg and Rubber Band builds and the numeric library versions. Same inputs give the same ID; change any of them and you get a new run. Older runs keep their 10-character settings-only IDs.
+- **Completed runs are immutable.** A render is written to `runs/<id>.partial` and renamed when complete; `provenance.json` (written last) records every input and output hash and the parent run (`notes.parent_run`, set by `next --write`). Rendering an ID that already exists returns it untouched. A folder at that ID that is not a completed run stops the render.
+- **Draft caches are checked before reuse.** Analysis and beats are keyed by source hash plus analyzer and tracker identity. Stems live in `draft/stems/<source hash>-<separator>/` with a manifest of source hash, separator settings and stem hashes; a folder that fails the check is renamed `*.invalid-<time>`, never deleted. The instrumental bed is named by the hashes of the stems it was summed from. Legacy name-keyed caches in old job folders are not reused, so re-drafting an old job analyses and separates once more.
+- **Old paths are resolved through content.** `recordings.py` keeps a registry in the score-video catalog (tables `recordings`, `locations`): every path a recording was seen at, including ones that no longer exist. `python recordings.py resolve-specs <archive>` writes `spec.resolved.json` beside each historical spec (the original is not touched) with every audio path mapped to its current file and the hash it was verified against. It never substitutes a file by name.
+
+Re-rendering a historical spec with current code is a new render, not the old one: the We Coming rev-4 spec rendered on 2026-12-01 differs from run `6cba9b9d8c` by −26 dB because commit `a32fbe6` changed the speech EQ and delay. A rating belongs to the run it was given to.
+
 ## Tests
 
 ~~~powershell
-& $py -m unittest test_automix_scorecard test_automix_ratings test_automix_render
+& $py -m unittest discover -p "test_*.py"
 ~~~
 
-They use synthetic audio only. `test_automix_render` needs FFmpeg.
+They use synthetic audio only and need FFmpeg. `test_recordings` and `test_automix_identity` cover source relocation, cache invalidation and render provenance.
 
 ## Limits
 

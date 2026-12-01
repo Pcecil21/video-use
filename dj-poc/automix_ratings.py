@@ -18,15 +18,21 @@ import time
 from pathlib import Path
 
 # keys that do not change how a render sounds, so they are not part of its identity
-_NOT_SETTINGS = ("name", "out_dir", "notes")
+_NOT_SETTINGS = ("name", "out_dir", "notes", "source_identity", "source_unresolved", "resolved_from")
 STEPS = 4            # a tunable's range is walked in this many steps
 TIE_BREAK_AXIS = "CE"   # listening-scorer axis used only to split renders Pete scored equally
 
 
+def spec_core(spec):
+    """The parts of a spec that change how a render sounds (everything but name, output folder and notes)."""
+    return {k: v for k, v in spec.items() if k not in _NOT_SETTINGS}
+
+
 def spec_id(spec):
-    """Short stable id for a spec: same settings give the same id, whatever the spec is called or stored."""
-    core = {k: v for k, v in spec.items() if k not in _NOT_SETTINGS}
-    return hashlib.sha1(json.dumps(core, sort_keys=True).encode()).hexdigest()[:10]
+    """Short stable id for a spec's settings. Since 2026-12-01 this is NOT a render id: renders are named by
+    automix.render_id, which also covers source audio, kit samples, code and tools. Logs written before then
+    use this id for their runs; both kinds of id can appear in one log."""
+    return hashlib.sha1(json.dumps(spec_core(spec), sort_keys=True).encode()).hexdigest()[:10]
 
 
 def _append(log, entry):
@@ -44,10 +50,13 @@ def _entries(log):
     return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def record_run(log, spec, passed, change=None, listen=None):
-    """Note that a spec was rendered, whether its scorecard passed, and the local listening scores if any."""
-    _append(log, {"type": "run", "id": spec_id(spec), "spec": spec, "passed": bool(passed), "change": change, "listen": listen})
-    return spec_id(spec)
+def record_run(log, spec, passed, change=None, listen=None, run_id=None):
+    """Note that a spec was rendered, whether its scorecard passed, and the local listening scores if any.
+    `run_id` is the render's id (automix.render_id); without it the settings id is used, as in older logs."""
+    rid = run_id or spec_id(spec)
+    _append(log, {"type": "run", "id": rid, "settings_id": spec_id(spec), "spec": spec, "passed": bool(passed),
+                  "change": change, "listen": listen})
+    return rid
 
 
 def history(log):
@@ -112,6 +121,9 @@ def next_variant(log):
     base_id = max(rated)[-1]
     base = h[base_id]["spec"]
     tunables = base.get("tunables", {})
+    # Compare settings, not run ids: a run id also covers source audio and code, so the same settings can have
+    # been rendered under several ids.
+    tried = {spec_id(v["spec"]) for v in h.values()}
 
     def step_for(param):
         lo, hi = tunables[param]
@@ -124,7 +136,7 @@ def next_variant(log):
         if v == v0:
             return None
         new = _with(base, param, v)
-        if spec_id(new) in h:
+        if spec_id(new) in tried:
             return None
         return new, {"base": base_id, "param": param, "from": v0, "to": v, "reason": reason}
 
@@ -138,7 +150,7 @@ def next_variant(log):
                 theirs, ours = _get(other["spec"], param), _get(base, param)
             except KeyError:
                 continue
-            if theirs != ours and spec_id(_with(other["spec"], param, ours)) == base_id:
+            if theirs != ours and spec_id(_with(other["spec"], param, ours)) == spec_id(base):
                 out = propose(param, 1 if ours > theirs else -1,
                               f"render {other_id} had {param}={theirs} and scored lower, so keep moving the same way")
                 if out:

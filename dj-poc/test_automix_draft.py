@@ -405,7 +405,7 @@ class EndToEndTests(unittest.TestCase):
                 p = d / f"bed_{name}.wav"; sf.write(p, sig, sr); stems[name] = p
             out, removed = ad.prepare_bed_file(orig, stems, 0.0, 10.0, d)
             self.assertTrue(removed)
-            self.assertEqual(out.name, "bed_instrumental.wav")
+            self.assertTrue(out.name.startswith("bed_instrumental_"))   # named by its stems' hashes (test_automix_identity)
             # Pure instrumental bed (silent vocal stem) stays on the original file untouched.
             sf.write(stems["vocals"], zeros, sr)
             out2, removed2 = ad.prepare_bed_file(orig, stems, 0.0, 10.0, d)

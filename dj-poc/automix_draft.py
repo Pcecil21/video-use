@@ -20,9 +20,13 @@ phrase list, and pass --skip for any line you do not want).
 The arrangement is the one shape that has been built and checked so far:
   intro 8 | verse 16 | build 8 | drop | verse 16 | build 8 | drop | outro
 """
+import hashlib
 import json
 import math
+import os
+import shutil
 import subprocess
+import time
 import warnings
 from pathlib import Path
 
@@ -31,6 +35,8 @@ import numpy as np
 warnings.filterwarnings("ignore")
 import librosa  # noqa: E402
 import soundfile as sf  # noqa: E402
+
+import recordings  # noqa: E402
 
 AN_SR = 22050
 HOP = 64
@@ -544,19 +550,29 @@ def beat_track(path):
     return [float(b) for b in beats], [float(d) for d in downbeats]
 
 
-def separate(path, tag, work):
-    """Split a song into drums / bass / other / vocals with torchaudio's Hybrid Demucs (CPU, chunked)."""
+def _beat_this_identity():
+    from importlib.metadata import version
+    return f"beat_this-{version('beat-this')} checkpoint=final0 device=cpu dbn=False"
+
+
+
+STEM_NAMES = ("drums", "bass", "other", "vocals")
+
+
+def _separator_identity():
+    """What produced a set of stems: model, library version and every setting that changes the output.
+    Changing any of these makes old stems a different artifact, so they are not reused."""
+    from importlib.metadata import version
+    return (f"torchaudio-{version('torchaudio')} HDEMUCS_HIGH_MUSDB_PLUS segment=12s overlap=1.5s "
+            f"input=-3dB/44100Hz/stereo/f32 norm=mono-mean-std")
+
+
+def _hdemucs(src):
+    """The heavy step: Hybrid Demucs on a 44.1 kHz stereo WAV. Returns ({stem name: (n, 2) array}, sample rate)."""
     import torch
     import torchaudio
-    names = ("drums", "bass", "other", "vocals")
-    out = {n: work / f"{tag}_{n}.wav" for n in names}
-    if all(p.exists() for p in out.values()):
-        return out
-    src = work / f"_{tag}_44k.wav"
-    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(path), "-af", "volume=-3dB", "-ar", "44100",
-                    "-ac", "2", "-c:a", "pcm_f32le", str(src)], check=True)
     model = torchaudio.pipelines.HDEMUCS_HIGH_MUSDB_PLUS.get_model().eval()
-    x, sr = sf.read(src, dtype="float32"); mix = torch.from_numpy(x.T)
+    x, sr = sf.read(src, dtype="float32", always_2d=True); mix = torch.from_numpy(x.T)
     ref = mix.mean(0); mean, std = ref.mean(), ref.std()
     mix = (mix - mean) / std
     seg, ov = int(12 * sr), int(1.5 * sr)
@@ -575,25 +591,106 @@ def separate(path, tag, work):
                 break
             start = end - ov
     est_all = est_all / wsum * std + mean
-    for name, stem in zip(model.sources, est_all):
-        sf.write(out[name], stem.T.numpy(), sr, subtype="FLOAT")
+    return {name: stem.T.numpy() for name, stem in zip(model.sources, est_all)}, sr
+
+
+def _stems_valid(folder, sha, ident):
+    """The stems in `folder` if its manifest matches this source and separator and every stem still has the
+    hash it was written with; otherwise None."""
+    try:
+        m = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+        if m["source_sha256"] != sha or m["separator"] != ident or set(m["stems"]) != set(STEM_NAMES):
+            return None
+        out = {n: folder / m["stems"][n]["file"] for n in STEM_NAMES}
+        if all(p.is_file() and recordings.file_sha256(p) == m["stems"][n]["sha256"] for n, p in out.items()):
+            return out
+    except (OSError, ValueError, KeyError):
+        pass
+    return None
+
+
+def separate(path, tag, work, splitter=None):
+    """Split a song into drums / bass / other / vocals, cached by content.
+
+    Stems live in work/stems/<source sha256[:16]>-<separator id[:8]>/ with a manifest of the source hash,
+    separator identity and each stem's hash. They are reused only when all of that checks out, so a different
+    song drafted into the same job can never pick up the previous song's stems, and stems that an older spec
+    points at are never overwritten. A folder that fails the check is kept aside (renamed *.invalid-<time>),
+    not deleted. File names keep the `<tag>_<stem>.wav` form so existing transcripts are still found."""
+    path = Path(path)
+    sha, ident = recordings.file_sha256(path), _separator_identity()
+    folder = work / "stems" / f"{sha[:16]}-{hashlib.sha256(ident.encode()).hexdigest()[:8]}"
+    found = _stems_valid(folder, sha, ident)
+    if found:
+        return found
+    if folder.exists():
+        folder.rename(folder.with_name(f"{folder.name}.invalid-{time.strftime('%Y%m%d-%H%M%S')}"))
+    tmp = folder.with_name(folder.name + ".partial")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    src = tmp / "_input_44k.wav"
+    subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(path), "-af", "volume=-3dB", "-ar", "44100",
+                    "-ac", "2", "-c:a", "pcm_f32le", str(src)], check=True)
+    stems, sr = (splitter or _hdemucs)(src)
     src.unlink()
-    return out
+    manifest = {"source": str(path), "source_sha256": sha, "separator": ident, "tag": tag,
+                "created": time.strftime("%Y-%m-%dT%H:%M:%S"), "stems": {}}
+    for name in STEM_NAMES:
+        f = tmp / f"{tag}_{name}.wav"
+        sf.write(f, stems[name], sr, subtype="FLOAT")
+        manifest["stems"][name] = {"file": f.name, "sha256": recordings.file_sha256(f)}
+    (tmp / "manifest.json").write_text(json.dumps(manifest, indent=1), encoding="utf-8")   # written last: marks completion
+    tmp.rename(folder)
+    return {n: folder / manifest["stems"][n]["file"] for n in STEM_NAMES}
 
 
 # ------------------------------------------------------------------ per-song analysis
+# Bump when analyze() changes what it computes, so older cached analyses are not mistaken for current ones.
+ANALYZER_VERSION = "draft-analysis-2"
+
+
+def _tracker_identity(tracker):
+    """Name and version of the beat tracker, part of every beat/analysis cache key."""
+    if tracker is beat_track:
+        return _beat_this_identity()
+    return getattr(tracker, "identity", f"{tracker.__module__}.{tracker.__qualname__}")
+
+
+def _read_cache(path, **expect):
+    """A cached JSON record, only if every expected field matches (source hash, analyzer, tracker ...)."""
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+        return d if isinstance(d, dict) and all(d.get(k) == v for k, v in expect.items()) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_atomic(path, text):
+    tmp = Path(str(path) + ".partial")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def analyze(path, work, tracker=beat_track, target_period=None):
-    """Everything draft needs to know about one song, cached as JSON next to the other draft files."""
+    """Everything draft needs to know about one song, cached as JSON next to the other draft files.
+
+    Cached by the recording's SHA-256 plus the analyzer and beat-tracker identities, and checked on read: a
+    different recording that happens to share a name and size (the old key) gets its own analysis."""
     path = Path(path)
-    cache = work / f"analysis_{path.stem[:40]}_{path.stat().st_size}_{'x' if target_period is None else round(target_period, 5)}.json"
-    if cache.exists():
-        return json.loads(cache.read_text())
-    tcache = work / f"beats_{path.stem[:40]}_{path.stat().st_size}.json"
-    if tcache.exists():
-        beats, downbeats = json.loads(tcache.read_text())
+    sha, tid = recordings.file_sha256(path), _tracker_identity(tracker)
+    tp = None if target_period is None else round(target_period, 5)
+    key = hashlib.sha256(json.dumps([ANALYZER_VERSION, tid, tp]).encode()).hexdigest()[:8]
+    cache = work / f"analysis_{sha[:16]}_{key}.json"
+    hit = _read_cache(cache, source_sha256=sha, analyzer=ANALYZER_VERSION, tracker=tid, target_period=tp)
+    if hit:
+        return hit
+    tcache = work / f"beats_{sha[:16]}_{hashlib.sha256(tid.encode()).hexdigest()[:8]}.json"
+    got = _read_cache(tcache, source_sha256=sha, tracker=tid)
+    if got:
+        beats, downbeats = got["beats"], got["downbeats"]
     else:
         beats, downbeats = tracker(path)
-        tcache.write_text(json.dumps([beats, downbeats]))
+        _write_atomic(tcache, json.dumps({"source": str(path), "source_sha256": sha, "tracker": tid, "beats": beats, "downbeats": downbeats}))
     y, _ = librosa.load(path, sr=AN_SR, mono=True)
     env_t = _env(y, AN_SR)
     g = fit_grid(y, AN_SR, 60.0 / float(np.median(np.diff(beats))), env_t=env_t)
@@ -626,8 +723,9 @@ def analyze(path, work, tracker=beat_track, target_period=None):
     out = {"file": str(path), "duration": round(dur, 2), "period": per, "offset": off, "downbeat_index": phase, "bpm": round(60 / per, 3),
            "steady_s": [round(t0, 1), round(t1, 1)], "first_bar": first, "levels_db": levels, "steady_bars": steady_bars,
            "tuning_cents": round(tuning * 100, 1), "chroma": [round(float(c), 4) for c in chroma], "key": f"{NOTE[tonic]} {mode}",
-           "tonic": tonic, "mode": mode}
-    cache.write_text(json.dumps(out))
+           "tonic": tonic, "mode": mode,
+           "source_sha256": sha, "analyzer": ANALYZER_VERSION, "tracker": tid, "target_period": tp}
+    _write_atomic(cache, json.dumps(out))
     return out
 
 
@@ -658,10 +756,15 @@ def prepare_bed_file(bed_path, stems, t0, t1, work, threshold_db=-18.0):
     inst_seg = sum(sf.read(stems[k], start=a, stop=b, dtype="float32", always_2d=True)[0] for k in ("drums", "bass", "other"))
     if _block_p95_db(voc, sr) <= _block_p95_db(inst_seg, sr) + threshold_db:
         return Path(bed_path), False
-    out = work / "bed_instrumental.wav"
-    if not out.exists() or any(Path(stems[k]).stat().st_mtime > out.stat().st_mtime for k in ("drums", "bass", "other")):
+    # Named by the hashes of the stems it is summed from: a spec that used an earlier instrumental keeps pointing
+    # at that exact audio, because a different bed can never be written under the same name.
+    parts = hashlib.sha256("".join(recordings.file_sha256(stems[k]) for k in ("drums", "bass", "other")).encode()).hexdigest()[:16]
+    out = work / f"bed_instrumental_{parts}.wav"
+    if not out.exists():
         full = sum(sf.read(stems[k], dtype="float32", always_2d=True)[0] for k in ("drums", "bass", "other"))
-        sf.write(out, full, sr, subtype="FLOAT")
+        tmp = out.with_name(out.stem + ".partial.wav")
+        sf.write(tmp, full, sr, subtype="FLOAT")
+        os.replace(tmp, out)
     return out, True
 
 

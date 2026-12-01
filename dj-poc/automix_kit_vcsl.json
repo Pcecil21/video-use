@@ -1,6 +1,6 @@
 {
  "about": "Real one-shot samples from the VCSL library (github.com/sgossner/VCSL, CC0 1.0). samples_dir is where they were downloaded on this machine; the licence file sits in that folder. A spec sets pitches for tuned samples with kit_tuning, because the right note depends on the mix's key.",
- "samples_dir": "C:/Users/pceci/Videos/DJ-Blend-PoC/Mashup-Al-Green-The-xx-01/v4/samples",
+ "samples_dir": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/v4/samples",
  "samples": {
   "kick_cajon": {"files": ["Cajon/Cajon_hit3_f_rr1.wav", "Cajon/Cajon_hit3_f_rr2.wav"], "f_range": [55, 130], "tail": 0.45},
   "frame": {"files": ["Frame Drum/HDrumL_Hit_v3_rr1_Sum.wav", "Frame Drum/HDrumL_Hit_v3_rr2_Sum.wav"], "f_range": [60, 140], "tail": 1.6},

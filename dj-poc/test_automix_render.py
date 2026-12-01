@@ -66,9 +66,10 @@ class RenderTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def test_run_folder_is_named_by_spec_id_and_has_every_output(self):
-        self.assertEqual(self.run_dir.name, ar.spec_id(self.spec))
-        for f in ("spec.json", "render_info.json", "scorecard.json", "mix.wav", "mix.mp3", "lane-vocals.wav", "lane-drums.wav"):
+    def test_run_folder_is_named_by_render_id_and_has_every_output(self):
+        # The id covers settings, source bytes, code and tools (see test_automix_identity), not the spec text alone.
+        self.assertEqual(self.run_dir.name, automix.render_id(self.spec))
+        for f in ("spec.json", "render_info.json", "scorecard.json", "provenance.json", "mix.wav", "mix.mp3", "lane-vocals.wav", "lane-drums.wav"):
             self.assertTrue((self.run_dir / f).exists(), f)
 
     def test_length_is_bars_plus_tail(self):
@@ -205,8 +206,8 @@ class RenderTests(unittest.TestCase):
     def test_run_is_logged_for_rating(self):
         log = Path(self.spec["out_dir"]) / "ratings.jsonl"
         h = ar.history(log)
-        self.assertIn(ar.spec_id(self.spec), h)
-        self.assertEqual(h[ar.spec_id(self.spec)]["passed"], self.card["passed"])
+        self.assertIn(self.run_dir.name, h)
+        self.assertEqual(h[self.run_dir.name]["passed"], self.card["passed"])
 
 
 if __name__ == "__main__":

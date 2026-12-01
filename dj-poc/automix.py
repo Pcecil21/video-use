@@ -28,8 +28,11 @@ explicit ratio; vocals are stretched once from the original stem.
 """
 import hashlib
 import json
+import os
+import shutil
 import subprocess
 import sys
+import time
 import warnings
 from pathlib import Path
 
@@ -41,6 +44,7 @@ import soundfile as sf  # noqa: E402
 from scipy import signal  # noqa: E402
 
 import automix_ratings as ratings  # noqa: E402
+import recordings  # noqa: E402
 import automix_scorecard as scorecard  # noqa: E402
 
 SR = 48000
@@ -161,11 +165,14 @@ def prepare_source(name, src, beat, work):
     ratio = beat / src["beat_s"] if "beat_s" in src else float(src.get("time_ratio", 1.0))
     pitch = float(src.get("pitch_st", 0.0))
     t0, t1 = src.get("excerpt", [0.0, None])
-    key = _cache_key(str(path), path.stat().st_size, path.stat().st_mtime_ns, ratio, pitch, t0, t1, src.get("mono", False), src.get("gain_db", 0.0))
+    # Keyed by the source's content and the stretcher's identity, not its path and date: a different recording
+    # saved under the same name, size and time must not reuse this one's stretched audio.
+    key = _cache_key(recordings.file_sha256(path), tool_identity()["rubberband"], ratio, pitch, t0, t1, src.get("mono", False), src.get("gain_db", 0.0))
     out = work / f"{name}_{key}.wav"
     if not out.exists():
         work.mkdir(parents=True, exist_ok=True)
         dec = work / f"_{name}_dec.wav"
+        final, out = out, work / f"_{name}_{key}.partial.wav"       # written whole, then renamed: no half files
         args = (["-ss", t0] if t0 else []) + (["-t", t1 - t0] if t1 else []) + ["-i", path, "-af", f"volume={src.get('gain_db', 0.0)}dB",
                 "-ac", 1 if src.get("mono") else 2, "-ar", SR, "-c:a", "pcm_f32le", dec]
         ff(args)
@@ -174,6 +181,8 @@ def prepare_source(name, src, beat, work):
         else:
             run([RB, "-q", "-t", f"{ratio:.8f}", "-p", pitch, dec, out])       # ratio is always explicit
             dec.unlink()
+        os.replace(out, final)
+        out = final
     audio = sf.read(out, dtype="float64", always_2d=True)[0]
     return (audio[:, 0] if src.get("mono") else audio), ratio, float(t0 or 0.0)
 
@@ -207,6 +216,8 @@ class Kit:
 
     def __init__(self, kit):
         self.dir = Path(kit["samples_dir"]); self.defs = kit["samples"]; self._cache = {}
+        if not self.dir.is_dir():          # the archive holding the samples moved once already (2026-11-30)
+            raise FileNotFoundError(f"kit samples_dir not found: {self.dir}. Update samples_dir in the kit JSON.")
 
     def takes(self, name):
         if name not in self._cache:
@@ -244,13 +255,70 @@ def _loop_to(x, n, xf=1.5):
     return out[:n]
 
 
+# ------------------------------------------------------------------ render identity
+# Bump when render() changes in a way the code hash would not show (it always shows: this is for humans).
+RENDERER_VERSION = "automix-render-2"
+_TOOLS = {}
+
+
+def tool_identity():
+    """SHA-256 (first 16) of the ffmpeg and Rubber Band executables in use: a different build can change audio."""
+    if not _TOOLS:
+        for name, exe in (("ffmpeg", shutil.which("ffmpeg")), ("rubberband", shutil.which(RB) or RB)):
+            _TOOLS[name] = f"{Path(exe).name}:{recordings.file_sha256(exe)[:16]}" if exe and Path(exe).is_file() else f"missing:{exe}"
+    return _TOOLS
+
+
+def _kit_identity(spec):
+    """Kit definition plus the hash of every sample file it names."""
+    if not spec.get("kit"):
+        return None
+    if isinstance(spec["kit"], dict):
+        cfg, cfg_id = spec["kit"], "inline"
+    else:
+        cfg, cfg_id = json.loads(Path(spec["kit"]).read_text()), recordings.file_sha256(spec["kit"])
+    if not Path(cfg["samples_dir"]).is_dir():
+        raise FileNotFoundError(f"kit samples_dir not found: {cfg['samples_dir']}. Update samples_dir in the kit JSON.")
+    files = sorted({f for d in cfg["samples"].values() for f in d["files"]})
+    return {"config": cfg_id, "samples": {f: recordings.file_sha256(Path(cfg["samples_dir"]) / f) for f in files}}
+
+
+def identity(spec):
+    """Everything that determines what a render sounds like: settings, the exact bytes of every source and
+    kit sample, the renderer code, the external tools and the numeric libraries."""
+    from importlib.metadata import version
+    return {
+        "settings": ratings.spec_core(spec),
+        "sources": {k: {"file": v["file"], "sha256": recordings.file_sha256(v["file"])} for k, v in spec["sources"].items()},
+        "kit": _kit_identity(spec),
+        "code": {"automix.py": recordings.file_sha256(__file__), "renderer": RENDERER_VERSION},
+        "tools": tool_identity(),
+        "libraries": {p: version(p) for p in ("numpy", "scipy", "soundfile", "librosa")},
+    }
+
+
+def render_id(spec, ident=None):
+    """12 hex characters of the SHA-256 of identity(spec). Same inputs, same id; any input changed, new id."""
+    return hashlib.sha256(json.dumps(ident or identity(spec), sort_keys=True).encode()).hexdigest()[:12]
+
+
 # ------------------------------------------------------------------ the render
 def render(spec, spec_path=None, listen=False):
     """Render a spec. Returns (run folder, scorecard). listen=True also runs the local listening scorer."""
     out_dir = Path(spec["out_dir"]); work = out_dir / "work"
-    run_id = ratings.spec_id(spec)
-    run_dir = out_dir / "runs" / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    ident = identity(spec)
+    run_id = render_id(spec, ident)
+    final_dir = out_dir / "runs" / run_id
+    # A completed run is immutable: same id means the same inputs, so it is returned as it is, never rewritten.
+    if final_dir.exists():
+        prov = final_dir / "provenance.json"
+        if prov.is_file() and json.loads(prov.read_text())["id"] == run_id:
+            print(f"already rendered: {final_dir} (inputs unchanged; not rewritten)")
+            return final_dir, json.loads((final_dir / "scorecard.json").read_text())
+        raise RuntimeError(f"{final_dir} exists but is not a completed render with this id; it was left untouched")
+    run_dir = final_dir.with_name(run_id + ".partial")          # everything is written here, then renamed whole
+    shutil.rmtree(run_dir, ignore_errors=True)                 # only ever an interrupted render of this same id
+    run_dir.mkdir(parents=True)
     beat = 60.0 / spec["bpm"]; bpb = spec.get("beats_per_bar", 4); bar = bpb * beat
     n_bars = spec["bars"]
     N = int(round((n_bars * bar + spec.get("tail_s", 6.0)) * SR))
@@ -494,13 +562,24 @@ def render(spec, spec_path=None, listen=False):
     (run_dir / "render_info.json").write_text(json.dumps({"id": run_id, "beat_s": beat, "bar_s": bar, "placed": placed,
                                                           "sections": sections, "preflight": preflight, "gain_db": round(float(gain), 2)}, indent=1))
     card = scorecard.score_run(run_dir)
+    notes = spec.get("notes") or {}
+    (run_dir / "provenance.json").write_text(json.dumps({
+        "id": run_id, "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "parent": notes.get("parent_run") or notes.get("base") if isinstance(notes, dict) else None,
+        "spec_file": str(spec_path) if spec_path else None,
+        "outputs": {p.name: recordings.file_sha256(p) for p in sorted(run_dir.iterdir()) if p.suffix in (".wav", ".mp3")},
+        "identity": ident,
+        "note": "Technical provenance only. Listening approval is recorded separately (ratings.jsonl / feedback).",
+    }, indent=1))                                               # written last: its presence marks a completed run
+    os.rename(run_dir, final_dir)
+    run_dir = final_dir
     # Log the run before anything optional happens, so a render is never lost to a later failure.
     log = out_dir / "ratings.jsonl"
-    ratings.record_run(log, spec, card["passed"], change=spec.get("notes"))
+    ratings.record_run(log, spec, card["passed"], change=spec.get("notes"), run_id=run_id)
     if listen:
         heard = _listen(run_dir)
         if heard:
-            ratings.record_run(log, spec, card["passed"], change=spec.get("notes"), listen=heard)
+            ratings.record_run(log, spec, card["passed"], change=spec.get("notes"), listen=heard, run_id=run_id)
     return run_dir, card
 
 
@@ -612,7 +691,7 @@ def main(argv):
             print("nothing to propose: rate a passing render first, or every one-step variant has been tried")
             return 1
         spec, change = out
-        spec["notes"] = change
+        spec["notes"] = {**change, "parent_run": change["base"]}
         print(f"next: {change['param']} {change['from']} -> {change['to']}  (base {change['base']}; {change['reason']})")
         if "--write" in argv:
             Path(argv[argv.index("--write") + 1]).write_text(json.dumps(spec, indent=1)); print("wrote", argv[argv.index("--write") + 1])
