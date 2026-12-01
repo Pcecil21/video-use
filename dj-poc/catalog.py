@@ -153,6 +153,17 @@ def _require(c, rid):
     return row[0]
 
 
+def register_file(db, path, basis):
+    """Register a file whose bytes were just read (e.g. by automix draft). A new recording stays 'unclassified'
+    until a library scan says whether it is an original; a known one keeps its kind. Returns its id."""
+    p = Path(path)
+    sha = rec.file_sha256(p)
+    with closing(connect(db)) as c, c:
+        rec._ensure_recording(c, sha, p, "unclassified", basis, p.stat().st_size)
+        rec._put_location(c, p, sha, p.stat())
+    return sha
+
+
 def _register_derived(c, path, sha, parent, basis):
     """Register a file this pipeline produced (a stem) as a derived recording of `parent`."""
     p = Path(path)
@@ -420,15 +431,24 @@ def link_scorevideo(db):
     return report
 
 
-def record_stems(db, source, separator, stems, receipt=None, observations=None):
-    """Link stem files to the recording they came from. stems = {name: (path, sha256)}; the hashes come from the
-    separator's own receipt, so 100 MB stems are not hashed again. `observations` = {name: [(field, value)]}."""
+def record_stems(db, source, separator, stems, receipt=None, observations=None, within=None):
+    """Link stem files to the recording they came from. stems = {name: (path, sha256 from the separator's
+    receipt)}. Each file is hashed and must match its receipt, so a stem rewritten after separation is never
+    catalogued under the old identity. `within`: the folder a receipt's files must sit in (a receipt cannot
+    point at arbitrary files). `observations` = {name: [(field, value)]}. Returns {"linked", "skipped"}."""
     sid = _rid(source)
-    n = 0
+    n, skipped = 0, []
     with closing(connect(db)) as c, c:
         _require(c, sid)
         for name, (path, sha) in stems.items():
+            if within is not None and not rec._under(Path(path).resolve(), [Path(within).resolve()]):
+                skipped.append(f"{name}: {path} is outside {within}")
+                continue
             if not Path(path).is_file():
+                skipped.append(f"{name}: {path} is missing")
+                continue
+            if rec.file_sha256(path) != sha:
+                skipped.append(f"{name}: {path} does not match its receipt")
                 continue
             _register_derived(c, path, sha, sid, f"stem '{name}' of {sid[:12]} by {separator}")
             if c.execute("SELECT 1 FROM stems WHERE source_recording=? AND separator=? AND stem=?", (sid, separator, name)).fetchone():
@@ -438,7 +458,7 @@ def record_stems(db, source, separator, stems, receipt=None, observations=None):
                    for f, v in (observations or {}).get(name, [])]
             _insert_claims(c, sha, None, obs)
             n += 1
-    return n
+    return {"linked": n, "skipped": skipped}
 
 
 def import_stems(db, root):
@@ -465,7 +485,9 @@ def import_stems(db, root):
         else:
             continue
         try:
-            report["imported"] += record_stems(db, src, sep, stems, receipt=str(f), observations=obs)
+            got = record_stems(db, src, sep, stems, receipt=str(f), observations=obs, within=f.parent)
+            report["imported"] += got["linked"]
+            report["skipped"] += [f"{f}: {x}" for x in got["skipped"]]
         except NotRegistered as e:
             report["skipped"].append(f"{f}: {e}")
     return report

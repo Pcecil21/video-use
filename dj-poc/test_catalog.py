@@ -189,6 +189,31 @@ class ImportExisting(Base):
         self.assertEqual(parent, self.sha)
 
 
+class StemReceiptsAreChecked(Base):
+    def receipt(self, folder, entries):
+        (folder / "manifest.json").write_text(json.dumps({"source": str(self.song), "source_sha256": self.sha,
+                                                          "separator": "sep", "stems": entries}))
+
+    def test_a_stem_changed_after_separation_is_not_linked_under_its_old_hash(self):
+        folder = self.tmp / "stems" / "x"
+        v = tone(folder / "vocals.wav", 500)
+        self.receipt(folder, {"vocals": {"file": "vocals.wav", "sha256": rec.file_sha256(v)}})
+        tone(v, 510)                                              # rewritten after the receipt
+        r = cat.import_stems(self.db, self.tmp / "stems")
+        self.assertEqual(r["imported"], 0)
+        self.assertTrue(any("does not match" in s for s in r["skipped"]))
+        self.assertEqual(cat.stems_of(self.db, self.sha), [])
+
+    def test_a_receipt_cannot_point_outside_its_own_folder(self):
+        folder = self.tmp / "stems" / "x"
+        folder.mkdir(parents=True)
+        outside = tone(self.tmp / "elsewhere" / "vocals.wav", 500)
+        self.receipt(folder, {"vocals": {"file": "../../elsewhere/vocals.wav", "sha256": rec.file_sha256(outside)}})
+        r = cat.import_stems(self.db, self.tmp / "stems")
+        self.assertEqual(r["imported"], 0)
+        self.assertTrue(any("outside" in s for s in r["skipped"]))
+
+
 class Transcripts(Base):
     def write(self, job, name, duration):
         t = job / "words" / "transcripts" / f"{name}.json"
