@@ -14,6 +14,7 @@ an agent can act on them by editing the spec.
 import copy
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from pathlib import Path
 _NOT_SETTINGS = ("name", "out_dir", "notes", "source_identity", "source_unresolved", "resolved_from")
 STEPS = 4            # a tunable's range is walked in this many steps
 TIE_BREAK_AXIS = "CE"   # listening-scorer axis used only to split renders Pete scored equally
+# Notes that are template text, not a verdict. feedback.py uses this same pattern.
+PLACEHOLDER = re.compile(r"your note here|^\s*(todo|tbd|xxx|note|n/?a)\s*$|<[^>]*note[^>]*>", re.I)
 
 
 def spec_core(spec):
@@ -69,6 +72,11 @@ def history(log):
                             "listen": e.get("listen") or prev.get("listen"),
                             "score": prev.get("score"), "notes": prev.get("notes", []), "order": len(out) if not prev else prev["order"]}
         elif e["type"] == "rating" and e["id"] in out:
+            # A placeholder ("your note here") is not Pete's opinion. The line stays in the log for history; it
+            # never counts as a score. Found 2026-12-01 in the Trio log, where it was the only rating.
+            if PLACEHOLDER.search(e.get("note") or ""):
+                out[e["id"]].setdefault("ignored", []).append(e)
+                continue
             out[e["id"]]["score"] = e["score"]
             if e.get("note"):
                 out[e["id"]]["notes"].append(e["note"])
@@ -105,8 +113,11 @@ def _with(spec, dotted, value):
     return new
 
 
-def next_variant(log):
+def next_variant(log, blocked=None):
     """Propose the next spec to render, or None when there is nothing rated to build on or nothing left to try.
+
+    `blocked` = {run id: reason} from feedback.blocked_runs: renders with a rejection or a structural complaint.
+    They are never the base, so a numeric nudge cannot stand in for the structural revision they need.
 
     Returns (spec, change) where change names the base render, the one parameter changed, and why.
     """
@@ -115,7 +126,7 @@ def next_variant(log):
     # enjoyment" breaks the tie (the axis that separated the one pair he had judged when it was calibrated),
     # then the most recent render.
     rated = [(v["score"], (v.get("listen") or {}).get(TIE_BREAK_AXIS, 0.0), v["order"], k)
-             for k, v in h.items() if v["passed"] and v["score"] is not None]
+             for k, v in h.items() if v["passed"] and v["score"] is not None and k not in (blocked or {})]
     if not rated:
         return None
     base_id = max(rated)[-1]

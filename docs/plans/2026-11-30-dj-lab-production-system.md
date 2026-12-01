@@ -98,3 +98,34 @@ Found during Phase 1:
 - One full-suite run had a transient `render_info.json` FileNotFoundError in a temp folder that did not reproduce in three later runs. Cause unknown.
 
 Next: Phase 2 (catalog: analyses, transcripts, feedback and render records in the same database), starting with feedback records, since the placeholder rating and scattered feedback affect every later phase.
+
+## Phase 2, first slice: listening feedback (2026-12-01)
+
+Phase 1 re-verified first: `db9d539` is committed (one commit ahead of the fork), registry status 89 original /
+8 generated / 572 derived recordings, 0 without a current file; full dj-poc suite OK.
+
+Built (uncommitted): `dj-poc/feedback.py`, tables `renders`, `render_sources`, `feedback` in the same score-video
+catalog (backup `library.sqlite3.pre-feedback-2026-12-01.bak`). Feedback is append-only and tied to the SHA-256 of
+the exact file heard; sources are original recordings by content; statuses approved / rejected /
+partially_improved / no_verdict / unreviewed; ratings only when explicitly given; categories carry who assigned
+them (agent categories are hypotheses).
+
+| Acceptance (brief, Phase 8) | Result |
+|---|---|
+| A rejected pairing is remembered | `automix draft` refuses a combination containing one unless `--revisit "<what changed>"`; real check: Nine Ball × Tsunami and 28 × Offshore × Beyond Beliefs blocked; Al Green × The xx passes (v2 heard as "sits together" after v1's rejection) |
+| Structural complaints lead to structural revisions | `automix next` will not use a rejected render, or one whose feedback names anything beyond vocal level, as its tuning base; it lists why |
+| Numeric tuning cannot silently override explicit feedback | Same gate; the placeholder rating no longer counts (`automix_ratings.history` ignores it; Trio `next` now proposes nothing instead of tuning from it) |
+| Next session recovers the latest approved baseline | `feedback.py baseline` returns only a render with its own approval; today there is none, and it says so |
+
+Imported: 9 rows from logs (2 ratings, one of them the excluded placeholder; 7 listening-feedback lines), 7 rows of
+feedback that existed only in HANDOFF prose (`docs/plans/feedback-import-2026-12-01.json`, wording as HANDOFF
+quotes it), sources for 13 renders. Tests: `test_feedback.py` (17); full dj-poc suite 189 OK.
+
+Open:
+- Categories on imported rows are my reading (categories_by=agent), not Pete's.
+- Zach-28 runs link 28, Offshore and Beyond Beliefs; the Narrator speech source did not link (its spec path is a
+  stem in another job). Speech roles do not define pairings, so this does not change the gate.
+- Remaining Phase 2 tables (versioned analyses, beat/tempo maps, harmonic windows, phrases, transcripts, stem
+  observations, candidate history) are not built yet.
+- `AUTOMIX.md` does not yet document `--revisit`; another session was editing the draft code at the same time,
+  so automix docs were left alone.

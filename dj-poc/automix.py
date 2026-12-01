@@ -628,6 +628,15 @@ def main(argv):
         if len(argv) < 4 or not opt("--out"):
             print("usage: automix.py draft <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,s,...>] [--render]")
             return 2
+        # Before any analysis or separation: was this relationship between songs already rejected by ear?
+        import feedback
+        gate = feedback.pairing_gate(recordings.default_db(), [argv[1], argv[2], argv[3]], revisit=opt("--revisit"))
+        for h in gate["rejected"]:
+            print(f"REJECTED BEFORE ({h['job']} {h['run_id'] or ''}): {h['who']}: {h['wording']}")
+        if not gate["ok"]:
+            print("refusing to draft a rejected pairing. Choose other songs, or say what is materially different: "
+                  "--revisit \"<what changes in the musical relationship>\"")
+            return 3
         skip = [float(x) for x in opt("--skip").split(",")] if opt("--skip") else []
         skip_speech = [float(x) for x in opt("--skip-speech").split(",")] if opt("--skip-speech") else []
         spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
@@ -637,6 +646,9 @@ def main(argv):
                                    speech2_pins=automix_draft.parse_pins(opt("--speech2-lines")) if opt("--speech2-lines") else None,
                                    separate_speech=[t for t, f in (("speech", "--separate-speech"), ("speech2", "--separate-speech2")) if f in argv],
                                    hooks=[float(x) for x in opt("--hooks").split(",")] if opt("--hooks") else None)
+        if gate["rejected"]:                         # keep the stated reason with the spec (notes do not change the sound)
+            spec.setdefault("notes", {})["revisit"] = {"reason": gate["revisit"], "rejected_before": [h["artifact"] for h in gate["rejected"]]}
+            (Path(opt("--out")) / "spec.json").write_text(json.dumps(spec, indent=1))
         print(automix_draft.describe(spec)); print("wrote", Path(opt("--out")) / "spec.json")
         if "--render" not in argv:
             return 0
@@ -684,11 +696,17 @@ def main(argv):
             print(k, "passed" if v["passed"] else "FAILED", "score", v["score"], "| scorer", v["listen"], "|", "; ".join(v["notes"]))
         return 0
     if cmd == "next":
-        out = ratings.next_variant(Path(argv[1]) / "ratings.jsonl")
-        for rid, score, note in ratings.open_notes(Path(argv[1]) / "ratings.jsonl"):
+        import feedback
+        log = Path(argv[1]) / "ratings.jsonl"
+        blocked = feedback.blocked_runs(recordings.default_db(), list(ratings.history(log)))
+        out = ratings.next_variant(log, blocked=blocked)
+        for rid, score, note in ratings.open_notes(log):
             print(f"note on {rid} (score {score}): {note}")
+        for rid, why in blocked.items():
+            print(f"not a base for numeric tuning: {rid}: {why}")
         if out is None:
-            print("nothing to propose: rate a passing render first, or every one-step variant has been tried")
+            print("nothing to propose: rate a passing render first, every one-step variant has been tried, or the "
+                  "listening feedback calls for a structural revision (see above)")
             return 1
         spec, change = out
         spec["notes"] = {**change, "parent_run": change["base"]}
