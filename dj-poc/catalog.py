@@ -320,7 +320,8 @@ def pairing_history(db, recording):
     out = [{"type": "candidate", **x} for x in cands]
     for x in rends:
         s = fb.latest(db, x["artifact"])
-        out.append({"type": "render", **x, "status": s["status"], "wording": s.get("wording"), "who": s.get("who")})
+        out.append({"type": "render", **x, "status": s["status"], "wording": s.get("wording"), "who": s.get("who"),
+                    "wording_kind": s.get("wording_kind")})
     return out
 
 
@@ -347,16 +348,32 @@ def _import_one_draft_cache(db, f):
         d = json.loads(f.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         return f"unreadable: {e}"
+    is_beats = f.name.startswith("beats_")
+    sibling_ref = None
+    if is_beats and isinstance(d, list) and len(d) == 2:
+        # Oldest beat caches hold only [beats, downbeats]. The analysis cached beside them under the same
+        # name/size key records which file that was; the size check below still applies.
+        m = LEGACY_NAME.match(f.name)
+        sib = sorted(f.parent.glob(f"analysis_{m.group(2)}_{m.group(3)}*.json")) if m else []
+        for s in sib:
+            try:
+                sibling_ref = json.loads(s.read_text(encoding="utf-8")).get("file")
+            except (OSError, ValueError):
+                continue
+            if sibling_ref:
+                break
+        if not sibling_ref:
+            return "legacy beat list with no sibling analysis naming its file"
+        d = {"beats": d[0], "downbeats": d[1]}
     if not isinstance(d, dict):
         return "not a cache record"
-    is_beats = f.name.startswith("beats_")
     if d.get("source_sha256"):                                    # content-keyed (since 2026-12-01)
         rid, basis = d["source_sha256"], "content hash"
         analyzer = d["tracker"] if is_beats else d["analyzer"]
         settings = {} if is_beats else {"tracker": d.get("tracker"), "target_period": d.get("target_period")}
     else:                                                         # older name/size key: verify before trusting it
         m = LEGACY_NAME.match(f.name)
-        ref = d.get("file") or d.get("source")
+        ref = d.get("file") or d.get("source") or sibling_ref
         if not m or not ref:
             return "legacy cache without a file path"
         try:
@@ -365,7 +382,7 @@ def _import_one_draft_cache(db, f):
             return f"legacy cache: {e}"
         if Path(got["path"]).stat().st_size != int(m.group(3)):
             return f"legacy cache: {got['path']} is no longer the size the cache was keyed on"
-        rid, basis = got["recording"], "legacy name/size cache"
+        rid, basis = got["recording"], "legacy name/size cache" + (" (file named by the sibling analysis)" if sibling_ref else "")
         analyzer = "beat_this (legacy draft cache)" if is_beats else "draft-analysis-1 (legacy)"
         settings = {"cache_key": f.name}
     with closing(connect(db)) as c:
@@ -582,7 +599,7 @@ def _show(db, target):
         if h["type"] == "candidate":
             print(f"candidate #{h['candidate']} as {h['role']} ({h['status']}): {h['brief']}")
         else:
-            print(f"render {h['job']} {h['run_id'] or ''} as {h['role']}: {h['status'].upper()}" + (f" - {h['who']}: {h['wording']}" if h.get("wording") else ""))
+            print(f"render {h['job']} {h['run_id'] or ''} as {h['role']}: {h['status'].upper()}" + (f" - {h['who']} ({h['wording_kind']}): {h['wording']}" if h.get("wording") else ""))
     return 0
 
 

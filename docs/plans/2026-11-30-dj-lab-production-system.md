@@ -129,3 +129,31 @@ Open:
   observations, candidate history) are not built yet.
 - `AUTOMIX.md` does not yet document `--revisit`; another session was editing the draft code at the same time,
   so automix docs were left alone.
+
+## Phase 2, analysis records (2026-12-01)
+
+Plan: `docs/plans/2026-12-01-0702-feat-catalog-analysis-records-plan.md`. Module `dj-poc/catalog.py` adds tables
+`analyses`, `claims`, `stems`, `transcripts`, `candidates`, `candidate_members` to the same score-video catalog;
+arrays go to a hash-checked store beside it (`%LOCALAPPDATA%\score-video\store\`). `automix draft` now records
+its analyses and stems there. Catalog backup before the real import: `library.sqlite3.pre-catalog-2026-12-01.bak`.
+
+Real import (both D: archives, dj-mix cache, score-video tracks):
+
+| Source | Result |
+|---|---|
+| Draft caches (legacy name/size) | 21 analyses + 21 beat lists imported, each verified by current file size; 2 skipped (`Nine-Ball-Preview-01/under.wav`: old C: path never registered, so not matched by name) |
+| dj-mix `analysis.sqlite3` | 21 rows imported read-only; 17 skipped (excerpts and stems not registered as recordings) |
+| dj-mix stem receipts | 35 stems linked to their source with separator identity and stem-to-source levels; 4 receipts skipped (source not registered) |
+| score-video `tracks` | 84 linked in place (CLAP vectors and tables untouched); 1 skipped (hash with no recording, known since Phase 0) |
+| Transcripts | 6 linked by name + duration; 2 unlinked (Zach-28 `speech_vocals` has no audio file; Miles-Away transcript has no duration) |
+
+Totals: 147 analyses for 96 recordings; 350 measured claims, 13,015 model-estimate claims, 0 human annotations.
+Verified: the 71 source cache/receipt/transcript files, the dj-mix database and score-video's `tracks`,
+`vectors` and `paths` were byte-identical before and after. Tests: `test_catalog.py` (23) plus 3 draft catalog
+tests; full dj-poc suite 217 OK with the real catalog unchanged by the run.
+
+Open:
+- Key and section estimates are often weak (Nine Ball's dj-mix key confidence is 0.14); they are labelled as
+  estimates, and Phase 3 decides how much to trust them per passage.
+- No human annotations exist yet; `catalog.py annotate` is the entry point when Pete corrects a key, downbeat
+  or lyric.

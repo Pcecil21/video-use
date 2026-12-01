@@ -150,6 +150,21 @@ class ImportExisting(Base):
         self.assertEqual(a["identity_basis"], "legacy name/size cache")
         self.assertEqual(cat.analyses(self.db, rec.file_sha256(self.other)), [])
 
+    def test_legacy_beat_list_takes_its_identity_from_the_sibling_analysis(self):
+        # Old beats_<name>_<size>.json files hold only [beats, downbeats]; the analysis with the same name and size
+        # key in the same folder records which file it was.
+        d = self.job() / "draft"
+        d.mkdir(parents=True)
+        size = self.song.stat().st_size
+        (d / f"analysis_Song A_{size}_0.5.json").write_text(json.dumps({"file": str(self.song), "bpm": 120.0}))
+        (d / f"beats_Song A_{size}.json").write_text(json.dumps([[0.1, 0.6], [0.1]]))
+        (d / "beats_Orphan_123.json").write_text(json.dumps([[0.1], [0.1]]))
+        r = cat.import_draft_caches(self.db, self.tmp / "Archive")
+        self.assertEqual(r["imported"], 2)
+        self.assertEqual(len(r["skipped"]), 1)
+        beats = [a for a in cat.analyses(self.db, self.sha) if a["analyzer"].startswith("beat_this")][0]
+        self.assertEqual(cat.load_payload(self.db, beats["id"]), {"beats": [0.1, 0.6], "downbeats": [0.1]})
+
     def test_djmix_rows_import_and_unregistered_hashes_are_skipped(self):
         src = self.tmp / "djmix.sqlite3"
         with closing_db(src) as c:
