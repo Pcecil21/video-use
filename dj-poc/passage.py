@@ -21,6 +21,7 @@ boundary: without words, a cut is "unverified".
 Usage (DJ env python):
   python passage.py timing "D:/Music/The xx - Intro.mp3" 0 37 [--bpm 100]     # beats from the music catalog
   python passage.py check <spec.json> [...]       # every placed line and every beat-locked span of a spec
+  python passage.py lead <run folder> [...]       # rendered lanes: is the music covering or rivalling the voice?
   python passage.py harmony <A> <A start s> <A bar s> <B> <B start s> <B bar s> <bars> [--shift st]
 """
 import json
@@ -331,6 +332,107 @@ def overlap_harmony(spec):
     return out
 
 
+# ---------------------------------------------------------------- pickups per slot
+PICKUP_TOLERANCE_BEATS = 0.25     # a source downbeat landing further than this from a mix bar line is misplaced
+
+
+def slot_pickups(spec, beats_for=None):
+    """For a beat-locked vocal: the source downbeat each placed line leads into (lines often start on a pickup,
+    a beat or two early) and whether that downbeat lands on a mix bar line. The downbeats come from the original
+    song's tracked beats (the separated voice shares its timeline)."""
+    block = spec["vocal"]
+    vox = spec["sources"][block["source"]]
+    if "beat_s" not in vox:
+        return {"status": "not beat-locked", "slots": []}
+    try:
+        _, downbeats, label = (beats_for or _beats_from_catalog)(_original_for(block["source"], spec))
+    except LookupError as e:
+        return {"status": "unknown", "reason": str(e), "slots": []}
+    bpb = spec.get("beats_per_bar", 4)
+    mix_beat = 60.0 / spec["bpm"]
+    r = vox["beat_s"] / mix_beat
+    rows = []
+    for s in block["slots"]:
+        p = pickup(s["start"], downbeats, vox["beat_s"])
+        row = {"at_bar": s["at_bar"], "start": s["start"], "downbeat": p["downbeat"], "pickup_beats": p["pickup_beats"], "issues": []}
+        if p["downbeat"] is not None:
+            t_mix0 = (s["at_bar"] + s.get("offset_beats", 0.0) / bpb) * bpb * mix_beat
+            x = ((t_mix0 + (p["downbeat"] - s["start"]) / r) / mix_beat) % bpb
+            dev = min(x, bpb - x)
+            if dev > PICKUP_TOLERANCE_BEATS:
+                row["issues"].append(f"the line's downbeat (source {p['downbeat']:.2f} s, after a {p['pickup_beats']:.2f}-beat pickup) "
+                                     f"lands {dev:.2f} beat(s) off the mix bar line")
+        rows.append(row)
+    return {"status": "checked", "from": label, "slots": rows}
+
+
+# ---------------------------------------------------------------- competing lead (3d)
+VOICE_BAND = (300.0, 3400.0)      # where a voice's intelligibility lives
+MASK_DB = -3.0                    # music within 3 dB of the voice in that band covers it
+MELODY_LEVEL_DB = -6.0            # a moving line quieter than this under the voice is accompaniment, not a rival
+SUNG_DBFS = -40.0
+
+
+def _band_db(y, sr, band):
+    import librosa
+    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=512)) ** 2
+    f = librosa.fft_frequencies(sr=sr, n_fft=2048)
+    return float(10 * np.log10(S[(f >= band[0]) & (f <= band[1])].sum() + 1e-12))
+
+
+def _note_changes(y, sr, min_s=0.15):
+    """How many times a predominant pitch moves to a new note and stays there (a held chord: none)."""
+    import librosa
+    f0, voiced, _ = librosa.pyin(y, fmin=150, fmax=1200, sr=sr, frame_length=2048, hop_length=512)
+    hop_s = 512 / sr
+    if np.mean(voiced) < 0.4:
+        return 0
+    notes = np.where(voiced, np.round(librosa.hz_to_midi(np.nan_to_num(f0, nan=1.0))), -1)
+    runs, cur, n = [], notes[0], 0
+    for x in notes:
+        if x == cur:
+            n += 1
+        else:
+            runs.append((cur, n))
+            cur, n = x, 1
+    runs.append((cur, n))
+    held = [x for x, k in runs if x >= 0 and k * hop_s >= min_s]
+    return sum(1 for a, b in zip(held, held[1:]) if a != b)
+
+
+def competing_lead(run_dir):
+    """Phase 3d, on a rendered run's own lanes (real levels, real processing): for every sung bar, does the
+    music cover the voice in its range, and does the music carry a moving melodic line of its own while the
+    voice sings? Both are reasons a vocal sounds buried or two songs sound at once."""
+    import librosa
+    run_dir = Path(run_dir)
+    bar = json.loads((run_dir / "render_info.json").read_text())["bar_s"]
+    sr = 22050
+    v = librosa.load(run_dir / "lane-vocals.wav", sr=sr, mono=True)[0]
+    m = librosa.load(run_dir / "lane-music.wav", sr=sr, mono=True)[0]
+    rows, masked, melody = [], [], []
+    for k in range(int(len(v) / sr // bar)):
+        a, b = int(k * bar * sr), int((k + 1) * bar * sr)
+        vs, ms = v[a:b], m[a:b]
+        if 10 * np.log10(np.mean(vs ** 2) + 1e-12) < SUNG_DBFS:
+            continue
+        rel = _band_db(ms, sr, VOICE_BAND) - _band_db(vs, sr, VOICE_BAND)
+        moves = _note_changes(ms, sr) if rel >= MELODY_LEVEL_DB else 0
+        rows.append({"bar": k, "music_vs_voice_db": round(rel, 1), "melody_moves": moves})
+        if rel >= MASK_DB:
+            masked.append(k)
+        if moves >= 1:
+            melody.append(k)
+    n = len(rows)
+    reasons = []
+    if n and len(masked) / n > 0.25:
+        reasons.append(f"in {len(masked)} of {n} sung bars the music is within {-MASK_DB:.0f} dB of the voice in its range")
+    if n and len(melody) / n > 0.25:
+        reasons.append(f"in {len(melody)} of {n} sung bars the music carries its own moving line near the voice's level")
+    return {"sung_bars": n, "masked_bars": masked, "melody_bars": melody, "clear": bool(n) and not reasons,
+            "reasons": reasons, "bars": rows}
+
+
 # ---------------------------------------------------------------- whole specs
 def check_slots(lines, slots, words=None, tail_s=1.5, max_gap=3.0, pads=(0.0, 0.0)):
     """Every placed line of one voice: the cut it really makes (start - pad_before, end + pad_after, with `pads`
@@ -432,6 +534,12 @@ def check_spec(spec_path, beats_for=None):
         except LookupError as e:                         # a source file cannot be found by content
             report["harmony"] = {"all": {"compatible": None, "clashing_bars": [], "judged_bars": 0, "reasons": [str(e)]}}
         report["problems"] += sum(h["compatible"] is not True for h in report["harmony"].values())
+    if spec.get("vocal", {}).get("slots"):
+        report["pickups"] = slot_pickups(spec, beats_for=beats_for if beats_for is not _beats_from_catalog else None)
+        report["problems"] += sum(bool(r["issues"]) for r in report["pickups"]["slots"])
+    if (spec_path.parent / "lane-vocals.wav").is_file() and (spec_path.parent / "render_info.json").is_file():
+        report["lead"] = competing_lead(spec_path.parent)        # a rendered run: judge its real levels
+        report["problems"] += not report["lead"]["clear"] and report["lead"]["sung_bars"] > 0
     return report
 
 
@@ -462,7 +570,17 @@ def format_report(r):
         mark = "ok" if h["compatible"] else "UNKNOWN" if h["compatible"] is None else "CLASHES"
         out.append(f"harmony, vocal over {g}: {mark} ({len(h['clashing_bars'])} of {h['judged_bars']} sung bars clash)"
                    + "".join(f"\n      - {x}" for x in h["reasons"]))
-    out.append(f"{r['problems']} problem(s). Listening decides musical quality; this only checks words, grids and chords.")
+    pk = r.get("pickups")
+    if pk:
+        bad = [x for x in pk["slots"] if x["issues"]]
+        out.append(f"pickups: {pk['status']}" + (f", {len(bad)} of {len(pk['slots'])} lines land off the bar" if pk["status"] == "checked" else "")
+                   + "".join(f"\n      - bar {x['at_bar']}: {x['issues'][0]}" for x in bad)
+                   + (f"\n      - {pk['reason']}" if pk.get("reason") else ""))
+    ld = r.get("lead")
+    if ld:
+        out.append(f"competing lead: {'clear' if ld['clear'] else 'PROBLEM'} ({len(ld['masked_bars'])} masked, "
+                   f"{len(ld['melody_bars'])} with a rival line, of {ld['sung_bars']} sung bars)" + "".join(f"\n      - {x}" for x in ld["reasons"]))
+    out.append(f"{r['problems']} problem(s). Listening decides musical quality; this only checks words, grids, chords and levels.")
     return "\n".join(out)
 
 
@@ -507,6 +625,13 @@ def main(argv):
                       f"  A {'/'.join(names[p] for p in row['a'])}  B {'/'.join(names[p] for p in row['b'])}")
         print("compatible" if r["compatible"] else "UNKNOWN" if r["compatible"] is None else "NOT compatible", *r["reasons"])
         return 0 if r["compatible"] else 1
+    if len(argv) >= 2 and argv[0] == "lead":
+        worst = 0
+        for d in argv[1:]:
+            r = competing_lead(d)
+            print(f"{d}: {'clear' if r['clear'] else 'PROBLEM'} ({r['sung_bars']} sung bars)", *r["reasons"], sep="\n  ")
+            worst = max(worst, 0 if r["clear"] else 1)
+        return worst
     if len(argv) >= 2 and argv[0] == "check":
         worst = 0
         for f in argv[1:]:
