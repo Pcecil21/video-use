@@ -385,7 +385,9 @@ def check_spec(spec_path, beats_for=None):
             by_source.setdefault(slot.get("source", block["source"]), []).append(slot)
         for src, slots in by_source.items():
             file = spec["sources"][src]["file"]
-            payload = _transcript(dirs, file)
+            # The separated voice and the song it came from share one timeline, so a transcript of either will
+            # do (draft looks both up the same way).
+            payload = _transcript(dirs, file) or _transcript(dirs, _original_for(src, spec))
             lines = aw.sentences(payload) if payload else None
             words = payload["words"] if payload and speech else None
             rows = check_slots(lines, slots, words=words, tail_s=SPEECH_TAIL_S if speech else SUNG_TAIL_S,
@@ -410,6 +412,12 @@ def check_spec(spec_path, beats_for=None):
                 report["problems"] += 1
                 continue
             t = timing(beats, downbeats, t0, t1, target_bpm=60.0 / s["beat_s"])
+            meter = t["meter"] or {}
+            measured = meter.get("beats_per_bar")
+            if measured and measured != bpb and (meter.get("consistency") or 0) >= MIN_METER_CONSISTENCY:
+                # The renderer advances bars by the spec's beats per bar: another meter drifts off the downbeats.
+                t["reasons"].append(f"the source's bars have {measured} beats here; the spec counts {bpb} per bar")
+                t["reliable"] = False
             off = t["reading"]["stretch_pct"] if t["reading"] and "stretch_pct" in t["reading"] else None
             if off is not None and abs(off) > 1.0:
                 t["reasons"].append(f"the spec's grid ({60 / s['beat_s']:.2f} BPM) disagrees with the tracked beats by {off:+.1f}%")

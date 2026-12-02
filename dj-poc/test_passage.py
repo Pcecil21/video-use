@@ -124,6 +124,36 @@ class SpecCheck(unittest.TestCase):
             r = ps.check_spec(d / "spec.json", beats_for=lambda f: ([], [], ""))
             self.assertEqual(r["problems"], 0, ps.format_report(r))
 
+    def test_a_transcript_of_the_original_recording_is_used_for_its_stem(self):
+        # PR #3 review: draft accepts a transcript of the original song for its separated vocal; check must too.
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            tr = d / "words" / "transcripts"
+            tr.mkdir(parents=True)
+            (tr / "The Song.json").write_text(json.dumps({"words": [{"type": "word", "text": "x.", "start": 1.0, "end": 2.0}]}))
+            spec = {"out_dir": str(d), "sources": {"vox": {"file": str(d / "draft" / "vocal_vocals.wav")}},
+                    "notes": {"drafted_from": {"vocal": str(d / "The Song.mp3")}},
+                    "vocal": {"source": "vox", "slots": [{"at_bar": 0, "start": 1.0, "end": 2.0, "pad_after_s": 1.5}]}}
+            (d / "spec.json").write_text(json.dumps(spec))
+            r = ps.check_spec(d / "spec.json", beats_for=lambda f: ([], [], ""))
+            self.assertTrue(r["voices"]["vocal"]["transcript"])
+            self.assertEqual(r["problems"], 0, ps.format_report(r))
+
+    def test_a_source_in_three_four_used_as_four_four_is_flagged(self):
+        # PR #3 review: a steady 3/4 grid passed because only tempo was compared; the renderer counts 4 per bar.
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            beats, _ = grid(120, 120)
+            spec = {"out_dir": str(d), "beats_per_bar": 4,
+                    "sources": {"bed": {"file": "bed.wav", "beat_s": 0.5, "offset_s": 0.0, "downbeat_index": 0}},
+                    "beds": [{"sources": ["bed"], "at_bar": 0, "from_bar": 2, "bars": 16}]}
+            (d / "spec.json").write_text(json.dumps(spec))
+            r = ps.check_spec(d / "spec.json", beats_for=lambda f: (beats, beats[::3], "test"))
+            self.assertFalse(r["timing"][0]["reliable"])
+            self.assertTrue(any("3 beats" in x for x in r["timing"][0]["reasons"]), r["timing"][0]["reasons"])
+
 
 def chord(*pcs, n=12):
     v = np.full(n, 0.02)
