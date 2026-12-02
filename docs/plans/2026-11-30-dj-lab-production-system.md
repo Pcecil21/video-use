@@ -185,3 +185,14 @@ plus `automix_words.transcribe_local` / `automix.py words --local`, fixtures `dj
 
 Not yet: the check is a command, not part of render or the scorecard; pickups are measured by a function but not
 yet reported per slot (vocal sources are often not beat-locked); 3c harmony and 3d competing lead are next.
+
+### Phase 3c status (2026-12-01)
+
+`passage.harmony` / `bar_chroma` / `passage.py harmony` (commit `fc26178`): bar-by-bar fit after the planned
+transposition, scoring only the dissonance sounding both adds. Synthetic: the same C major progression one bar
+apart is rejected; real audio (The xx "Intro" against itself): in step 0/16 bars clash, two semitones off 11/16
+(rejected), corrected shift 0/16. Major-second weight 0.7 set on that one song: provisional.
+
+Not met yet: draft still accepts a key match on its own. The harmony check is a command and a function; it is
+not yet run on a spec's actual overlaps (vocal slot over bed, hook over drop) or used to refuse a draft. That
+wiring, pickups reported per slot, and 3d competing lead are the next steps.
