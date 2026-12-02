@@ -83,13 +83,27 @@ def history(log):
     return out
 
 
-def rate(log, run_id, score, note=""):
-    """Record Pete's verdict on one render. The latest score for an id wins; every note is kept."""
+def rate(log, run_id, score, note="", db=None):
+    """Record Pete's verdict on one render. The latest score for an id wins; every note is kept.
+
+    With `db` (the score-video catalog), the rating is also copied into its feedback table, which is what
+    pairing_gate, blocked_runs and threshold calibration read. Without this a score lived only in the job's
+    ratings.jsonl until someone ran `feedback.py import-logs` by hand. The copy reuses
+    feedback.import_ratings_log: it imports every rating line not yet in the catalog (keyed by file:line),
+    so re-rating never duplicates a row and older unimported ratings in the same log are backfilled.
+    The log line is written first, so a catalog failure never loses the rating; it is raised, not hidden."""
     if not isinstance(score, int) or not 1 <= score <= 5:
         raise ValueError(f"score must be a whole number from 1 to 5, got {score!r}")
     if run_id not in history(log):
         raise KeyError(f"no render with id {run_id} in {log}")
     _append(log, {"type": "rating", "id": run_id, "score": score, "note": note})
+    if db is None:
+        return 0
+    import feedback                      # imported here: feedback imports this module (circular at load time)
+    run = Path(log).parent / "runs" / run_id
+    if not run.is_dir():                 # the importer would only print "skipped"; a lost catalog copy must be loud
+        raise FileNotFoundError(f"rating saved to {log}, but not to the catalog: run folder {run} not found")
+    return feedback.import_ratings_log(db, log)
 
 
 def _get(spec, dotted):
