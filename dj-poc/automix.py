@@ -13,7 +13,7 @@ Command line:
   python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--speech <file>] [--skip-speech <s,...>] [--hooks <s,...>] [--render]
                             [--speech2 <file>] [--speech-lines "s-e@bar,..."] [--speech2-lines ...] [--separate-speech] [--separate-speech2]
                             [--vocal-lines "s-e@bar, s-e<bar, s-e@bar~"]
-  python automix.py words   <out_dir> <audio file> ...        (uploads to ElevenLabs Scribe; prints the lines)
+  python automix.py words   <out_dir> <audio file> ...        (faster-whisper on this PC; --upload for ElevenLabs Scribe)
   python automix.py render  <spec.json> [--no-listen]
   python automix.py score   <run folder>
   python automix.py listen  <out_dir> <run id>
@@ -658,14 +658,20 @@ def main(argv):
         return 0 if card["passed"] else 1
     if cmd == "words":                               # transcribe voices so lines can be placed by what they say
         import automix_words
-        local = "--local" in argv
-        files = [a for a in argv[2:] if a != "--local"]
-        if len(argv) < 3 or not files:
-            print("usage: automix.py words <out_dir> <audio file> [...] [--local]\n"
-                  "  default: uploads each file to ElevenLabs Scribe; --local: faster-whisper on this PC, nothing uploaded")
+        # Recordings stay on this PC unless uploading is asked for by name. Any other flag stops the command: a
+        # mistyped flag must never turn into a file name and fall through to the upload.
+        upload = "--upload" in argv
+        flags = [a for a in argv[2:] if a.startswith("-") and a not in ("--upload", "--local")]
+        files = [a for a in argv[2:] if not a.startswith("-")]
+        if len(argv) < 3 or not files or flags:
+            print((f"unknown option(s): {' '.join(flags)}\n" if flags else "")
+                  + "usage: automix.py words <out_dir> <audio file> [...] [--upload]\n"
+                  "  default: faster-whisper on this PC, nothing uploaded; --upload: ElevenLabs Scribe (sends the audio)")
             return 2
+        if upload:
+            print(f"uploading {len(files)} file(s) to ElevenLabs Scribe")
         for f in files:
-            out = (automix_words.transcribe_local if local else automix_words.transcribe)(f, Path(argv[1]) / "words")
+            out = (automix_words.transcribe if upload else automix_words.transcribe_local)(f, Path(argv[1]) / "words")
             lines = automix_words.sentences(json.loads(out.read_text(encoding="utf-8")))
             print(f"\n{Path(f).name}: {len(lines)} lines")
             for l in lines:
