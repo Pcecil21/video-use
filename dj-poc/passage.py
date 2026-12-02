@@ -21,6 +21,7 @@ boundary: without words, a cut is "unverified".
 Usage (DJ env python):
   python passage.py timing "D:/Music/The xx - Intro.mp3" 0 37 [--bpm 100]     # beats from the music catalog
   python passage.py check <spec.json> [...]       # every placed line and every beat-locked span of a spec
+  python passage.py harmony <A> <A start s> <A bar s> <B> <B start s> <B bar s> <bars> [--shift st]
 """
 import json
 import math
@@ -183,6 +184,77 @@ def transcript_confidence(payload):
     return round(float(math.exp(np.mean(lps))), 4) if lps else None
 
 
+# ---------------------------------------------------------------- harmony (3c)
+# How harsh two pitch classes sound together, by interval class: minor second, tritone, major second. Thirds,
+# fourths and fifths count as consonant. A heuristic over chroma, not a chord transcription. The major-second
+# weight was set on real audio (The xx "Intro" against itself, 2026-12-01): at 0.4 a copy two semitones off
+# passed as compatible (3 of 16 bars clashing, the Al Green x The xx situation); at 0.7 it fails (11 of 16)
+# while in-step, corrected-shift and up-a-fourth copies still pass. One song: provisional until checked on more.
+IC_DISSONANCE = {1: 1.0, 6: 0.8, 2: 0.7}
+DISSONANT_BAR = 0.15          # a bar scoring above this sounds like two different chords at once
+CLASH_SHARE = 0.25            # a quarter of the judged bars clashing makes the overlap incompatible
+TONES = 3                     # strongest pitch classes per bar: roughly the chord, ignoring passing notes
+
+
+def _tones(v):
+    v = np.asarray(v, dtype=float)
+    if v.sum() < 1e-3:
+        return None
+    idx = np.argsort(v)[-TONES:]
+    return {int(p): float(v[p] / v[idx].sum()) for p in idx if v[p] > 0}
+
+
+def _dissonance(ta, tb):
+    num = den = 0.0
+    for a, wa in ta.items():
+        for b, wb in tb.items():
+            d = abs(a - b) % 12
+            num += wa * wb * IC_DISSONANCE.get(min(d, 12 - d), 0.0)
+            den += wa * wb
+    return num / den if den else 0.0
+
+
+def harmony(bars_a, bars_b, shift_b=0):
+    """Bar-by-bar harmonic fit of two passages played together: per-bar 12-bin chroma for each (bar k of A
+    sounds with bar k of B), with B moved by `shift_b` semitones as the mix plans to. Same key is not enough:
+    two passages in one key whose chords move at different times still clash, bar after bar."""
+    rows, judged, clash = [], 0, []
+    for k, (a, b) in enumerate(zip(bars_a, bars_b)):
+        ta, tb = _tones(a), _tones(np.roll(np.asarray(b, dtype=float), shift_b))
+        if ta is None or tb is None:
+            rows.append({"bar": k, "dissonance": None})
+            continue
+        judged += 1
+        # Only the dissonance that sounding both adds: a bar's own seconds (sus chords, passing notes) are part
+        # of that passage already and would otherwise count against any partner, including itself.
+        d = max(0.0, _dissonance(ta, tb) - (_dissonance(ta, ta) + _dissonance(tb, tb)) / 2)
+        rows.append({"bar": k, "dissonance": round(d, 3), "a": sorted(ta), "b": sorted(tb)})
+        if d > DISSONANT_BAR:
+            clash.append(k)
+    out = {"shift_b": shift_b, "bars": rows, "judged_bars": judged, "clashing_bars": clash, "reasons": []}
+    if judged < 2:
+        out["compatible"] = None
+        out["reasons"].append(f"only {judged} bar(s) with harmony on both sides: too little to judge")
+        return out
+    share = len(clash) / judged
+    out["share"] = round(share, 3)
+    out["compatible"] = share < CLASH_SHARE
+    if not out["compatible"]:
+        out["reasons"].append(f"{len(clash)} of {judged} bars clash (bars {', '.join(map(str, clash[:12]))}): "
+                              "the chords move at different times or in different keys")
+    return out
+
+
+def bar_chroma(path, start_s, bar_s, bars, sr=22050):
+    """Mean CQT chroma of each bar of a passage, read from the audio (librosa, as the rest of the analysis)."""
+    import librosa
+    y, _ = librosa.load(path, sr=sr, mono=True, offset=max(0.0, start_s), duration=bar_s * bars + 0.1)
+    hop = 512
+    ch = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop)
+    per = bar_s * sr / hop
+    return [ch[:, int(k * per):max(int(k * per) + 1, int((k + 1) * per))].mean(axis=1) for k in range(bars)]
+
+
 # ---------------------------------------------------------------- whole specs
 def check_slots(lines, slots, words=None, tail_s=1.5, max_gap=3.0, pads=(0.0, 0.0)):
     """Every placed line of one voice: the cut it really makes (start - pad_before, end + pad_after, with `pads`
@@ -327,6 +399,19 @@ def main(argv):
         print(f"beats from {a['analyzer']} {a['version'][:40]}")
         print(json.dumps(t, indent=1))
         return 0 if t["reliable"] else 1
+    if len(argv) >= 8 and argv[0] == "harmony":
+        fa, ta, ba, fb_, tb, bb, n = argv[1], float(argv[2]), float(argv[3]), argv[4], float(argv[5]), float(argv[6]), int(argv[7])
+        shift = int(argv[argv.index("--shift") + 1]) if "--shift" in argv else 0
+        r = harmony(bar_chroma(fa, ta, ba, n), bar_chroma(fb_, tb, bb, n), shift_b=shift)
+        names = "C C# D D# E F F# G G# A A# B".split()
+        for row in r["bars"]:
+            if row["dissonance"] is None:
+                print(f"bar {row['bar']:3d}: silent on one side")
+            else:
+                print(f"bar {row['bar']:3d}: {row['dissonance']:.2f}{' CLASH' if row['dissonance'] > DISSONANT_BAR else ''}"
+                      f"  A {'/'.join(names[p] for p in row['a'])}  B {'/'.join(names[p] for p in row['b'])}")
+        print("compatible" if r["compatible"] else "UNKNOWN" if r["compatible"] is None else "NOT compatible", *r["reasons"])
+        return 0 if r["compatible"] else 1
     if len(argv) >= 2 and argv[0] == "check":
         worst = 0
         for f in argv[1:]:

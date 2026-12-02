@@ -9,6 +9,7 @@ The regression cases are real failures, kept as timings only (no lyrics) in fixt
 """
 import json
 import unittest
+import unittest.mock
 from pathlib import Path
 
 import numpy as np
@@ -124,6 +125,70 @@ class SpecCheck(unittest.TestCase):
             self.assertEqual(r["problems"], 0, ps.format_report(r))
 
 
+def chord(*pcs, n=12):
+    v = np.full(n, 0.02)
+    for p in pcs:
+        v[p % 12] = 1.0
+    return v
+
+
+C, G, AM, F = chord(0, 4, 7), chord(7, 11, 2), chord(9, 0, 4), chord(5, 9, 0)
+
+
+class Harmony(unittest.TestCase):
+    """Phase 3c: the same key is not the same chords at the same time."""
+
+    def test_the_same_progression_in_step_is_compatible(self):
+        r = ps.harmony([C, G, AM, F] * 2, [C, G, AM, F] * 2)
+        self.assertTrue(r["compatible"], r["reasons"])
+        self.assertEqual(r["clashing_bars"], [])
+
+    def test_chords_with_their_own_seconds_do_not_clash_with_themselves(self):
+        # Found on The xx "Intro": several bars' strongest pitch classes hold a minor second (C-E-F, E-G#-A, from
+        # passing notes), and the passage scored 9 of 16 bars "clashing" against itself because a bar's own
+        # seconds were counted as a clash with the other passage.
+        real = [chord(4, 9, 11), chord(0, 4, 5), chord(0, 5, 7), chord(4, 8, 9)]
+        self.assertTrue(ps.harmony(real * 2, real * 2)["compatible"])
+
+    def test_same_key_with_the_chords_a_bar_apart_is_not_accepted(self):
+        # Both passages are plainly C major; the second moves one bar late (F-C-G-Am against C-G-Am-F).
+        r = ps.harmony([C, G, AM, F] * 2, [F, C, G, AM] * 2)
+        self.assertFalse(r["compatible"])
+        self.assertTrue(any("clash" in x for x in r["reasons"]), r["reasons"])
+
+    def test_the_planned_transposition_is_applied_before_comparing(self):
+        d_major = [np.roll(x, 2) for x in (C, G, AM, F)]           # the same progression a tone higher
+        self.assertFalse(ps.harmony([C, G, AM, F], d_major)["compatible"])
+        self.assertTrue(ps.harmony([C, G, AM, F], d_major, shift_b=-2)["compatible"])
+
+    def test_silent_bars_are_not_judged(self):
+        quiet = np.zeros(12)
+        r = ps.harmony([C, quiet, AM], [C, G, quiet])
+        self.assertEqual(r["judged_bars"], 1)
+        self.assertIsNone(r["compatible"])                          # too little evidence to call it either way
+
+
+XX = Path(r"D:\Music\The xx - Intro.mp3")
+
+
+@unittest.skipUnless(XX.is_file(), "needs the local music library (D:\\Music)")
+class HarmonyOnRealAudio(unittest.TestCase):
+    """The same 16 bars of The xx "Intro" against themselves: in step, out of step, and transposed."""
+
+    @classmethod
+    def setUpClass(cls):
+        d = [x for x in FIX["xx_intro"]["downbeats"] if x > 40][0]
+        cls.A = ps.bar_chroma(str(XX), d, 2.4, 16)
+        cls.up2 = [np.roll(x, 2) for x in cls.A]
+
+    def test_in_step_is_compatible(self):
+        self.assertEqual(ps.harmony(self.A, self.A)["clashing_bars"], [])
+
+    def test_two_semitones_off_is_not_compatible_until_the_shift_is_applied(self):
+        self.assertFalse(ps.harmony(self.A, self.up2)["compatible"])
+        self.assertTrue(ps.harmony(self.A, self.up2, shift_b=-2)["compatible"])
+
+
 class Pickups(unittest.TestCase):
     def test_a_line_starting_half_a_beat_early_is_a_pickup_into_the_next_downbeat(self):
         downbeats = [0.0, 2.0, 4.0, 6.0]
@@ -148,6 +213,31 @@ class TranscriptConfidence(unittest.TestCase):
         self.assertAlmostEqual(ps.transcript_confidence(fw), 0.7)
         self.assertAlmostEqual(ps.transcript_confidence(sc), 0.8, places=5)
         self.assertIsNone(ps.transcript_confidence({"words": []}))
+
+
+class WordsCommandStaysLocal(unittest.TestCase):
+    """Review finding: a mistyped flag became a file name and the audio went to the cloud service by default."""
+
+    def run_words(self, *args):
+        import automix
+        calls = []
+        real = (aw.transcribe, aw.transcribe_local)
+        aw.transcribe = lambda f, d: calls.append(("upload", f)) or Path("x")          # noqa: E731
+        aw.transcribe_local = lambda f, d: calls.append(("local", f)) or Path("x")     # noqa: E731
+        try:
+            with unittest.mock.patch("pathlib.Path.read_text", return_value='{"words": []}'):
+                code = automix.main(["words", "out", *args])
+        finally:
+            aw.transcribe, aw.transcribe_local = real
+        return code, calls
+
+    def test_transcription_is_local_unless_upload_is_asked_for(self):
+        self.assertEqual(self.run_words("a.wav")[1], [("local", "a.wav")])
+        self.assertEqual(self.run_words("a.wav", "--upload")[1], [("upload", "a.wav")])
+
+    def test_an_unknown_flag_stops_the_command_instead_of_becoming_a_file(self):
+        code, calls = self.run_words("a.wav", "--locl")
+        self.assertEqual((code, calls), (2, []))
 
 
 class LocalTranscription(unittest.TestCase):
