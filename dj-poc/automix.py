@@ -13,7 +13,7 @@ Command line:
   python automix.py draft   <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,...>] [--speech <file>] [--skip-speech <s,...>] [--hooks <s,...>] [--render]
                             [--speech2 <file>] [--speech-lines "s-e@bar,..."] [--speech2-lines ...] [--separate-speech] [--separate-speech2]
                             [--vocal-lines "s-e@bar, s-e<bar, s-e@bar~"]
-  python automix.py words   <out_dir> <audio file> ...        (uploads to ElevenLabs Scribe; prints the lines)
+  python automix.py words   <out_dir> <audio file> ...        (faster-whisper on this PC; --upload for ElevenLabs Scribe)
   python automix.py render  <spec.json> [--no-listen]
   python automix.py score   <run folder>
   python automix.py listen  <out_dir> <run id>
@@ -64,6 +64,7 @@ MIX_DEFAULTS = {
     "bed_hall_send": {},          # per-source send into the shared hall, e.g. {"rio": 0.1}
 }
 VOCAL_DEFAULTS = {"pad_before_s": 0.18, "pad_after_s": 0.45, "highpass_hz": 140, "comp_ratio": 2.5, "air_db": 2.0, "expander_db": 14.0}
+SPEECH_DEFAULTS = {"pad_before_s": 0.10, "pad_after_s": 0.35, "highpass_hz": 110, "comp_ratio": 3.0, "over_bed_db": 11.0}
 
 
 def run(cmd):
@@ -459,7 +460,7 @@ def render(spec, spec_path=None, listen=False):
     #     against the backing the same way as the singing, a little louder because speech has to be understood.
     talk = np.zeros(N)
     if spec.get("speech"):
-        scfg = {"pad_before_s": 0.10, "pad_after_s": 0.35, "highpass_hz": 110, "comp_ratio": 3.0, "over_bed_db": 11.0, **spec["speech"]}
+        scfg = {**SPEECH_DEFAULTS, **spec["speech"]}
         # A slot may name its own source, so two speakers can share a mix. Each speaker is treated and levelled
         # on their own, so a quiet recording and a loud one end up equally clear.
         for name in dict.fromkeys(slot.get("source", scfg["source"]) for slot in scfg["slots"]):
@@ -626,7 +627,7 @@ def main(argv):
         import automix_draft
         opt = lambda flag: argv[argv.index(flag) + 1] if flag in argv else None
         if len(argv) < 4 or not opt("--out"):
-            print("usage: automix.py draft <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,s,...>] [--render]")
+            print("usage: automix.py draft <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,s,...>] [--allow-clash '<reason>'] [--render]")
             return 2
         # Before any analysis or separation: was this relationship between songs already rejected by ear?
         import feedback
@@ -639,13 +640,18 @@ def main(argv):
             return 3
         skip = [float(x) for x in opt("--skip").split(",")] if opt("--skip") else []
         skip_speech = [float(x) for x in opt("--skip-speech").split(",")] if opt("--skip-speech") else []
-        spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
+        try:
+            spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
                                    speech=opt("--speech"), exclude_speech=skip_speech, speech2=opt("--speech2"),
                                    vocal_pins=automix_draft.parse_pins(opt("--vocal-lines")) if opt("--vocal-lines") else None,
                                    speech_pins=automix_draft.parse_pins(opt("--speech-lines")) if opt("--speech-lines") else None,
                                    speech2_pins=automix_draft.parse_pins(opt("--speech2-lines")) if opt("--speech2-lines") else None,
                                    separate_speech=[t for t, f in (("speech", "--separate-speech"), ("speech2", "--separate-speech2")) if f in argv],
-                                   hooks=[float(x) for x in opt("--hooks").split(",")] if opt("--hooks") else None)
+                                   hooks=[float(x) for x in opt("--hooks").split(",")] if opt("--hooks") else None,
+                                   allow_clash=opt("--allow-clash"))
+        except automix_draft.HarmonyClash as e:       # the key matched, the chords under the voice did not
+            print(f"refusing this draft: {e}")
+            return 3
         if gate["rejected"]:                         # keep the stated reason with the spec (notes do not change the sound)
             spec.setdefault("notes", {})["revisit"] = {"reason": gate["revisit"], "rejected_before": [h["artifact"] for h in gate["rejected"]]}
             (Path(opt("--out")) / "spec.json").write_text(json.dumps(spec, indent=1))
@@ -657,11 +663,20 @@ def main(argv):
         return 0 if card["passed"] else 1
     if cmd == "words":                               # transcribe voices so lines can be placed by what they say
         import automix_words
-        if len(argv) < 3:
-            print("usage: automix.py words <out_dir> <audio file> [<audio file> ...]   (uploads each file to ElevenLabs Scribe)")
+        # Recordings stay on this PC unless uploading is asked for by name. Any other flag stops the command: a
+        # mistyped flag must never turn into a file name and fall through to the upload.
+        upload = "--upload" in argv
+        flags = [a for a in argv[2:] if a.startswith("-") and a not in ("--upload", "--local")]
+        files = [a for a in argv[2:] if not a.startswith("-")]
+        if len(argv) < 3 or not files or flags:
+            print((f"unknown option(s): {' '.join(flags)}\n" if flags else "")
+                  + "usage: automix.py words <out_dir> <audio file> [...] [--upload]\n"
+                  "  default: faster-whisper on this PC, nothing uploaded; --upload: ElevenLabs Scribe (sends the audio)")
             return 2
-        for f in argv[2:]:
-            out = automix_words.transcribe(f, Path(argv[1]) / "words")
+        if upload:
+            print(f"uploading {len(files)} file(s) to ElevenLabs Scribe")
+        for f in files:
+            out = (automix_words.transcribe if upload else automix_words.transcribe_local)(f, Path(argv[1]) / "words")
             lines = automix_words.sentences(json.loads(out.read_text(encoding="utf-8")))
             print(f"\n{Path(f).name}: {len(lines)} lines")
             for l in lines:

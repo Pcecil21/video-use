@@ -5,6 +5,7 @@ judgement that was made by hand (and sometimes made wrong) on 2026-11-29. The la
 three synthetic "songs", renders it, and requires the scorecard to pass. The beat tracker and the stem
 separator are stood in for, so the tests need only ffmpeg."""
 import contextlib
+import json
 import io
 import os
 import tempfile
@@ -365,6 +366,94 @@ class SectionPlanTests(unittest.TestCase):
         s = ad.section_plan(drop_bars=11, outro_bars=0)
         self.assertEqual([x["bars"] for x in s if x["kind"] == "drop"], [[32, 40], [64, 72]])
         self.assertEqual(s[-1]["kind"], "drop")
+
+
+def three_songs(d, bed_chords, sr=22050):
+    """The end-to-end songs (drop 120 BPM in C major, bed 100 BPM, vocal 110 BPM singing G), with the bed's chord
+    changing every bed bar through `bed_chords` (lists of Hz)."""
+    bar = 2.0
+    n = int(52 * bar * sr)
+    t = np.arange(n) / sr
+    lvl = np.concatenate([np.full(int(16 * bar * sr), 0.06), np.full(int(24 * bar * sr), 0.5), np.full(n - int(40 * bar * sr), 0.08)])
+    chord = sum(np.sin(2 * np.pi * f * t) for f in (130.81, 164.81, 196.00, 261.63)) / 4
+    drop = lvl * (0.6 * chord + 2.5 * clicks(120, 52 * bar, first_s=0.0, sr=sr)[:n])
+    sf.write(d / "drop.wav", np.stack([drop, drop], 1), sr)
+    nb = int(180 * sr)
+    tb = np.arange(nb) / sr
+    bed_bar = 2.4
+    pad = np.zeros(nb)
+    for k in range(int(180 / bed_bar) + 1):
+        a, z = int(k * bed_bar * sr), min(nb, int((k + 1) * bed_bar * sr))
+        pad[a:z] = sum(np.sin(2 * np.pi * f * tb[a:z]) for f in bed_chords[k % len(bed_chords)]) / 3
+    sf.write(d / "bed.wav", np.stack([0.08 * pad + 0.25 * clicks(100, 180, first_s=0.0, sr=sr)[:nb]] * 2, 1), sr)
+    nv = int(150 * sr)
+    tv = np.arange(int(2.5 * sr)) / sr
+    voice = np.zeros(nv)
+    for i in range(22):
+        a = int((4 + 6.0 * i) * sr)
+        voice[a:a + len(tv)] = (0.15 + 0.03 * (i % 5)) * np.sin(2 * np.pi * 392.0 * tv) * np.hanning(len(tv)) ** 0.2
+    song = voice + 0.2 * clicks(110, 150, first_s=0.0, sr=sr)[:nv] + 0.05 * np.sin(2 * np.pi * 130.81 * np.arange(nv) / sr)
+    sf.write(d / "vocal_song.wav", np.stack([song, song], 1), sr)
+    sf.write(d / "vocal_stem.wav", np.stack([voice, voice], 1), sr)
+
+
+def fake_tracker(path):
+    bpm = {"drop": 120.0, "bed": 100.0, "vocal_song": 110.0}[Path(path).stem]
+    beats = np.arange(0, sf.info(path).duration - 0.1, 60 / bpm)
+    return beats.tolist(), beats[::4].tolist()
+
+
+def fake_separator(path, tag, work):
+    x, r = sf.read(path)
+    out = {}
+    for name, sig in (("other", x * 0.5), ("bass", x * 0.2), ("drums", x * 0.3), ("vocals", np.zeros_like(x))):
+        out[name] = work / f"{tag}_{name}.wav"
+        sf.write(out[name], sig, r)
+    return out
+
+
+C_MAJOR, F_SHARP_MAJOR = (130.81, 164.81, 196.00), (185.00, 233.08, 277.18)
+
+
+class DraftCommandTests(unittest.TestCase):
+    def test_draft_without_its_arguments_prints_usage(self):
+        # The usage line once held unescaped quotes around <reason> and raised NameError instead of printing.
+        import subprocess
+        import sys
+        done = subprocess.run([sys.executable, str(Path(automix.__file__)), "draft"], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("--allow-clash", done.stdout)
+
+
+class HarmonyGateTests(unittest.TestCase):
+    """Same key is not enough: draft refuses a pairing whose chords clash with the sung line, bar by bar."""
+
+    def draft(self, d, bed_chords, **kw):
+        three_songs(d, bed_chords)
+        return ad.draft(d / "vocal_song.wav", d / "bed.wav", d / "drop.wav", d / "out", vocal_stem=d / "vocal_stem.wav",
+                        tracker=fake_tracker, separator=fake_separator, kit=None, log=lambda *a: None, **kw)
+
+    def test_a_bed_that_keeps_moving_to_a_clashing_chord_is_refused_and_kept_for_inspection(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            with self.assertRaises(ad.HarmonyClash) as caught:
+                self.draft(d, [C_MAJOR, F_SHARP_MAJOR])
+            self.assertIn("bed", str(caught.exception))
+            self.assertFalse((d / "out" / "spec.json").exists())
+            rejected = json.loads((d / "out" / "spec.rejected.json").read_text())
+            self.assertFalse(rejected["notes"]["harmony"]["bed"]["compatible"])
+
+    def test_a_stated_reason_lets_the_draft_through_and_is_kept_with_the_spec(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            spec = self.draft(d, [C_MAJOR, F_SHARP_MAJOR], allow_clash="testing the tritone rub on purpose")
+            self.assertEqual(spec["notes"]["harmony_override"], "testing the tritone rub on purpose")
+            self.assertTrue((d / "out" / "spec.json").exists())
+
+    def test_a_bed_on_the_sung_chord_passes(self):
+        with tempfile.TemporaryDirectory() as d:
+            spec = self.draft(Path(d), [C_MAJOR])
+            self.assertTrue(spec["notes"]["harmony"]["bed"]["compatible"])
 
 
 class EndToEndTests(unittest.TestCase):

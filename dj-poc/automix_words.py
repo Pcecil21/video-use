@@ -7,6 +7,8 @@ produced a "chorus" that ran into the next verse, a build line cut mid-phrase, a
 What this module does:
   - `transcribe` sends ONE audio file to ElevenLabs Scribe through the project's helpers/transcribe.py and
     caches the result. This uploads the audio, so it only runs when asked for (`automix.py words ...`).
+  - `transcribe_local` does the same on this PC with faster-whisper (`automix.py words --local`); nothing leaves
+    the machine. Sung words are less reliable than speech, so every word keeps its probability.
   - `sentences` turns word timings into lines (split at sentence punctuation and at pauses).
   - `lyric_sheet` writes every line of every voice with its time, next to where the draft placed things.
 
@@ -15,6 +17,7 @@ Producer pass). The sheet is what the producer reads; `--vocal-lines`, `--speech
 the decision is given back to draft.
 """
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -70,6 +73,23 @@ def transcribe(path, words_dir, language="en"):
            "--edit-dir", str(words_dir), "--language", language]
     subprocess.run(cmd, check=True)
     return words_dir / "transcripts" / f"{Path(path).stem}.json"
+
+
+# The whisper-writer environment holds faster-whisper 1.2.1; the medium model Pete approved is on D:.
+WHISPER_PY = Path(os.environ.get("DJ_WHISPER_PYTHON", r"C:\Users\pceci\Tools\whisper-writer\venv\Scripts\python.exe"))
+
+
+def transcribe_local(path, words_dir, language="en", model="medium"):
+    """Transcribe one file on this PC with faster-whisper (nothing is uploaded). Writes the same transcript shape
+    `sentences` reads, with a probability per word and the audio duration. Cached: a second call is free."""
+    out = Path(words_dir) / "transcripts" / f"{Path(path).stem}.json"
+    if out.is_file():
+        return out
+    if not WHISPER_PY.is_file():
+        raise FileNotFoundError(f"faster-whisper environment not found at {WHISPER_PY} (set DJ_WHISPER_PYTHON)")
+    subprocess.run([str(WHISPER_PY), str(Path(__file__).with_name("fw_transcribe.py")), str(path), str(out),
+                    "--model", model, "--language", language], check=True)
+    return out
 
 
 def lyric_sheet(spec, lines_by_source):
