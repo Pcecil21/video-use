@@ -64,6 +64,7 @@ MIX_DEFAULTS = {
     "bed_hall_send": {},          # per-source send into the shared hall, e.g. {"rio": 0.1}
 }
 VOCAL_DEFAULTS = {"pad_before_s": 0.18, "pad_after_s": 0.45, "highpass_hz": 140, "comp_ratio": 2.5, "air_db": 2.0, "expander_db": 14.0}
+SPEECH_DEFAULTS = {"pad_before_s": 0.10, "pad_after_s": 0.35, "highpass_hz": 110, "comp_ratio": 3.0, "over_bed_db": 11.0}
 
 
 def run(cmd):
@@ -459,7 +460,7 @@ def render(spec, spec_path=None, listen=False):
     #     against the backing the same way as the singing, a little louder because speech has to be understood.
     talk = np.zeros(N)
     if spec.get("speech"):
-        scfg = {"pad_before_s": 0.10, "pad_after_s": 0.35, "highpass_hz": 110, "comp_ratio": 3.0, "over_bed_db": 11.0, **spec["speech"]}
+        scfg = {**SPEECH_DEFAULTS, **spec["speech"]}
         # A slot may name its own source, so two speakers can share a mix. Each speaker is treated and levelled
         # on their own, so a quiet recording and a loud one end up equally clear.
         for name in dict.fromkeys(slot.get("source", scfg["source"]) for slot in scfg["slots"]):
@@ -657,11 +658,14 @@ def main(argv):
         return 0 if card["passed"] else 1
     if cmd == "words":                               # transcribe voices so lines can be placed by what they say
         import automix_words
-        if len(argv) < 3:
-            print("usage: automix.py words <out_dir> <audio file> [<audio file> ...]   (uploads each file to ElevenLabs Scribe)")
+        local = "--local" in argv
+        files = [a for a in argv[2:] if a != "--local"]
+        if len(argv) < 3 or not files:
+            print("usage: automix.py words <out_dir> <audio file> [...] [--local]\n"
+                  "  default: uploads each file to ElevenLabs Scribe; --local: faster-whisper on this PC, nothing uploaded")
             return 2
-        for f in argv[2:]:
-            out = automix_words.transcribe(f, Path(argv[1]) / "words")
+        for f in files:
+            out = (automix_words.transcribe_local if local else automix_words.transcribe)(f, Path(argv[1]) / "words")
             lines = automix_words.sentences(json.loads(out.read_text(encoding="utf-8")))
             print(f"\n{Path(f).name}: {len(lines)} lines")
             for l in lines:

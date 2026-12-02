@@ -157,3 +157,31 @@ Open:
   estimates, and Phase 3 decides how much to trust them per passage.
 - No human annotations exist yet; `catalog.py annotate` is the entry point when Pete corrects a key, downbeat
   or lyric.
+
+## Phase 3: phrase and harmonic alignment (started 2026-12-01)
+
+Stages, each with its own acceptance before the next:
+
+| Stage | What | Acceptance |
+|---|---|---|
+| 3a timing | `dj-poc/passage.py`: per-passage local BPM, half/double readings against a target tempo, beat-interval jitter, drift start->end, meter/downbeat consistency, from beats already in the catalog. Verdict `reliable` / `unreliable` with reasons; never a silent default. | The xx "Intro" 0-37 s (the grid that broke Al Green v1) is unreliable and 40-120 s reliable; Nine Ball's opening is flagged. |
+| 3b phrases | Cut checks against whole transcript lines and their tails, pickups relative to the next downbeat, dead air inside speech slots, transcript confidence; local transcription through the installed faster-whisper (whisper-writer venv, model on D:). Silence alone never defines a boundary. | We Coming renders Pete called "cut awkwardly" / "not natural" (3b5fc233f3, b1da477e07) and fa585fc96a are flagged; the word-placed 68d6179d87 (rated 4/5) passes. |
+| 3c harmony | Chord movement across the full overlap, bar by bar, after the planned transposition; same key with clashing movement is not accepted. | Regression on known pairs (Passionfruit B major vs Rio Grande C# major clash). |
+| 3d competing lead | Vocal/melodic activity of both passages in the overlap. | TBD with 3c. |
+
+### Phase 3a + 3b status (2026-12-01)
+
+Built on branch `feat/dj-phase3-alignment` (off `feat/dj-speech`): `dj-poc/passage.py` (timing, check_cut,
+complete, dead_air, pickup, transcript_confidence, check_spec; CLI `timing`, `check`), `dj-poc/fw_transcribe.py`
+plus `automix_words.transcribe_local` / `automix.py words --local`, fixtures `dj-poc/fixtures/passage_regressions.json`
+(timings only, no lyrics), `test_passage.py` (17).
+
+| Acceptance | Result |
+|---|---|
+| Known pickup and phrase-cutting failures become regression cases | We Coming 3b5fc233f3 ("cut awkwardly"), b1da477e07 ("not natural") and fa585fc96a cut through sung lines and are flagged; 68d6179d87 (rated 4/5) passes its sung slots. The Deion closing slot's 8.03 s of dead air is flagged. On the real spec the check also finds the bar-12 Freeman cut that stops mid-sentence, already noted in HANDOFF. |
+| Unreliable meter or tempo is surfaced | The xx "Intro" 0-37 s unreliable (interval spread 0.315), 40-120 s reliable at 100 BPM; Nine Ball 0-37 s unreliable. Real specs: the Offshore bed span under the We Coming verses and the Slide bed opening under Miles Away are reported unreliable by the tracked beats although draft's onset fit called them steady; the report shows the disagreement instead of choosing. |
+| Complete passages remain intact | `complete()` returns whole lines plus tails up to the next words; `check_spec` uses the renderer's own pads (`automix.VOCAL_DEFAULTS`, `automix.SPEECH_DEFAULTS`). |
+| Local transcription, no upload | faster-whisper medium on a 36 s Deion excerpt: 57 words in 42 s; last word 35.32 s vs Scribe 35.34 s. |
+
+Not yet: the check is a command, not part of render or the scorecard; pickups are measured by a function but not
+yet reported per slot (vocal sources are often not beat-locked); 3c harmony and 3d competing lead are next.

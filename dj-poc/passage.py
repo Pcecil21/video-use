@@ -1,0 +1,342 @@
+"""Is this passage safe to use, and where are its real boundaries? (DJ Lab Phase 3a timing, 3b phrases.)
+
+Why this exists: the failures Pete heard were alignment failures that no level meter shows.
+  - Al Green x The xx v1 ("two separate recordings"): the vocal was warped onto a beat grid that is broken for
+    the first ~37 s of The xx "Intro". Nothing said the grid was unreliable there.
+  - We Coming ("higher love was cut awkwardly", "the cut over ... is not natural"): sung lines were cut in the
+    middle, because cuts came from pauses, not from the words.
+  - We Coming: a "closing line" held 2.6 s of speech and then 8 s of nothing.
+
+What each check returns is evidence with a verdict and the reasons for it. An unreliable passage is reported as
+unreliable; nothing here invents confidence or fills a gap with a default. Silence alone never defines a
+boundary: without words, a cut is "unverified".
+
+  timing(beats, downbeats, t0, t1, target_bpm)   local tempo, half/double readings, jitter, drift, meter
+  check_cut(lines, start, end)                    does a cut split a line (or cut its tail)?
+  complete(lines, start, end)                     the smallest cut holding whole lines plus their tails
+  dead_air(words, start, end)                     stretches inside a speech slot with no words
+  pickup(t, downbeats, beat_s)                    how many beats before its downbeat a line starts
+  transcript_confidence(payload)                  0-1 from faster-whisper probabilities or Scribe logprobs
+
+Usage (DJ env python):
+  python passage.py timing "D:/Music/The xx - Intro.mp3" 0 37 [--bpm 100]     # beats from the music catalog
+  python passage.py check <spec.json> [...]       # every placed line and every beat-locked span of a spec
+"""
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+import automix_words as aw
+
+# A beat interval this far from the passage's median is a missed, extra or misplaced beat.
+STRAY_INTERVAL = 0.35
+# Beat-interval spread above this is not a steady grid (steady live drums measured 0.017-0.025).
+MAX_IBI_CV = 0.08
+MIN_BEATS = 8
+# Tempo change from the first to the last quarter of a passage worth a warning: one constant grid will drift.
+DRIFT_WARN_PCT = 2.0
+# A stretch larger than this to reach the target tempo is audible on most material.
+STRETCH_WARN_PCT = 8.0
+MIN_METER_CONSISTENCY = 0.8
+# A tail may stop this far before the next words, so the next line's first consonant is not caught (the same
+# margin automix_draft.resolve_pins leaves after a placed line).
+TAIL_MARGIN = 0.15
+# Tail a cut must keep after its last word, when the next words allow: a sung line's held note and decay (the
+# "cut awkwardly" fix gave each sung cut up to 1.5 s), a spoken line's short room tail.
+SUNG_TAIL_S = 1.5
+SPEECH_TAIL_S = 0.3
+
+
+# ---------------------------------------------------------------- timing
+def _meter(beats, downbeats, med):
+    """Beats per bar from the downbeats inside the passage, and how consistently bars have that length."""
+    tol = 0.25 * med
+    counts = []
+    for a, b in zip(downbeats[:-1], downbeats[1:]):
+        counts.append(int(np.sum((beats >= a - tol) & (beats < b - tol))))
+    if len(counts) < 3:
+        return {"beats_per_bar": None, "consistency": None, "bars": len(counts)}
+    vals, n = np.unique(counts, return_counts=True)
+    return {"beats_per_bar": int(vals[np.argmax(n)]), "consistency": round(float(n.max() / n.sum()), 3), "bars": len(counts)}
+
+
+def timing(beats, downbeats, t0, t1, target_bpm=None):
+    """Timing evidence for the passage [t0, t1] of one recording, from its tracked beats and downbeats."""
+    b = np.asarray([x for x in beats if t0 <= x <= t1], dtype=float)
+    d = np.asarray([x for x in downbeats if t0 <= x <= t1], dtype=float)
+    out = {"span": [t0, t1], "beats": int(len(b)), "bpm": None, "reading": None, "readings": [], "ibi_cv": None,
+           "max_dev_ms": None, "drift_pct": None, "meter": None, "reasons": [], "warnings": []}
+    if len(b) < MIN_BEATS:
+        out["reasons"].append(f"only {len(b)} beats tracked in {t1 - t0:.1f} s: not enough to measure tempo")
+        out["reliable"] = False
+        return out
+    ibi = np.diff(b)
+    med = float(np.median(ibi))
+    bpm = 60.0 / med
+    cv = float(ibi.std() / ibi.mean())
+    stray = int(np.sum(np.abs(ibi - med) > STRAY_INTERVAL * med))
+    # Start-to-end tempo change from a straight-line fit of interval against beat number (quarter medians
+    # understate a steady ramp: they read 120 -> 126 BPM as +3.8%).
+    slope, icpt = np.polyfit(np.arange(len(ibi)), ibi, 1)
+    drift = (icpt / (icpt + slope * (len(ibi) - 1)) - 1.0) * 100.0
+    out.update(bpm=round(bpm, 3), ibi_cv=round(cv, 3), max_dev_ms=round(float(np.max(np.abs(ibi - med))) * 1000, 1),
+               drift_pct=round(drift, 2))
+    if cv > MAX_IBI_CV or stray:
+        out["reasons"].append(f"beats are irregular here (interval spread {cv:.3f}, {stray} intervals off by more than "
+                              f"{STRAY_INTERVAL:.0%}): the tracker did not find a steady grid in this span")
+    if abs(drift) > DRIFT_WARN_PCT:
+        out["warnings"].append(f"tempo drifts {drift:+.1f}% from start to end: follow a tempo map, not one constant grid")
+
+    readings = [{"name": n, "bpm": round(bpm * f, 3)} for n, f in (("half", 0.5), ("as tracked", 1.0), ("double", 2.0))]
+    if target_bpm:
+        for r in readings:
+            r["stretch_pct"] = round((target_bpm / r["bpm"] - 1.0) * 100.0, 2)
+        out["reading"] = min(readings, key=lambda r: abs(math.log(target_bpm / r["bpm"])))
+        if abs(out["reading"]["stretch_pct"]) > STRETCH_WARN_PCT:
+            out["warnings"].append(f"reaching {target_bpm} BPM needs a {out['reading']['stretch_pct']:+.1f}% stretch")
+    else:
+        out["reading"] = readings[1]
+    out["readings"] = readings
+
+    out["meter"] = m = _meter(b, d, med)
+    if m["beats_per_bar"] is None:
+        out["reasons"].append(f"only {len(d)} downbeats in this span: the meter and bar phase cannot be checked")
+    elif m["consistency"] < MIN_METER_CONSISTENCY:
+        out["reasons"].append(f"meter is inconsistent: only {m['consistency']:.0%} of bars have {m['beats_per_bar']} beats")
+    out["reliable"] = not out["reasons"]
+    return out
+
+
+# ---------------------------------------------------------------- phrases
+def check_cut(lines, start, end, tail_s=None, tol=0.05):
+    """Problems with cutting a voice at [start, end], judged by its transcript lines. `tail_s`: also require the
+    decay after the last word, up to this long or until the next words. Without lines the cut is unverified."""
+    if lines is None:
+        return {"status": "unverified", "issues": [], "lines": [],
+                "reason": "no transcript: boundaries found from silence alone are not trusted"}
+    issues, inside = [], []
+    for i, ln in enumerate(lines):
+        a, b = ln["start"], ln["end"]
+        if a + tol < start < b - tol:
+            issues.append(f"catches the last {b - start:.2f} s of the line {a:.2f}-{b:.2f}" if b - start < start - a
+                          else f"starts {start - a:.2f} s into the line {a:.2f}-{b:.2f}")
+        if a + tol < end < b - tol:
+            issues.append(f"catches the first {end - a:.2f} s of the line {a:.2f}-{b:.2f}" if end - a < b - end
+                          else f"ends {b - end:.2f} s before the end of the line {a:.2f}-{b:.2f}")
+        if start - tol <= a and b <= end + tol:
+            inside.append(ln)
+            if tail_s and (i + 1 == len(lines) or lines[i + 1]["start"] >= end - tol):     # the last line in the cut
+                nxt = lines[i + 1]["start"] if i + 1 < len(lines) else math.inf
+                need = min(b + tail_s, nxt - TAIL_MARGIN)
+                if end < need - tol:
+                    issues.append(f"cuts the tail of the line ending {b:.2f}: {need - end:.2f} s more is available before the next words")
+    if not inside and not issues:
+        issues.append("holds no words")
+    return {"status": "issues" if issues else "ok", "issues": issues, "lines": inside}
+
+
+def complete(lines, start, end, tail_s=1.5, gap_s=0.05):
+    """The smallest cut around [start, end] that holds whole lines, plus each last line's tail (up to `tail_s`,
+    stopping `gap_s` before the next words)."""
+    touched = [ln for ln in lines if ln["end"] > start and ln["start"] < end]
+    if not touched:
+        return {"start": start, "end": end, "added_before": 0.0, "added_after": 0.0, "lines": []}
+    s = min(start, touched[0]["start"])
+    e = max(end, touched[-1]["end"])
+    later = [ln["start"] for ln in lines if ln["start"] >= touched[-1]["end"]]
+    e = max(e, min(touched[-1]["end"] + tail_s, (later[0] - gap_s) if later else math.inf))
+    return {"start": round(s, 3), "end": round(e, 3), "added_before": round(start - s, 3), "added_after": round(e - end, 3),
+            "lines": touched}
+
+
+def dead_air(words, start, end, max_gap=3.0):
+    """Stretches longer than `max_gap` inside [start, end] with no words (a speech slot that runs on empty)."""
+    ws = sorted((w["start"], w["end"]) for w in words if w.get("type", "word") == "word" and w["end"] > start and w["start"] < end)
+    edges = [start] + [x for w in ws for x in w] + [end]
+    gaps = []
+    for a, b in zip(edges[0::2], edges[1::2]):
+        if b - a > max_gap:
+            gaps.append({"from": round(a, 2), "to": round(b, 2), "seconds": round(b - a, 2)})
+    return gaps
+
+
+def pickup(t, downbeats, beat_s, tol=0.02):
+    """The downbeat a line leads into, and how many beats before it the line starts (0 = on the downbeat)."""
+    nxt = [d for d in downbeats if d >= t - tol]
+    if not nxt:
+        return {"downbeat": None, "pickup_beats": None}
+    d = nxt[0]
+    return {"downbeat": d, "pickup_beats": round(max(0.0, d - t) / beat_s, 3)}
+
+
+def transcript_confidence(payload):
+    """Mean word confidence, 0-1: faster-whisper gives probabilities, Scribe gives log-probabilities. Sung words
+    score lower than speech, so a low value means 'check the words', not 'wrong'."""
+    words = [w for w in payload.get("words", []) if w.get("type", "word") == "word"]
+    probs = [w["probability"] for w in words if "probability" in w]
+    if probs:
+        return round(float(np.mean(probs)), 4)
+    lps = [w["logprob"] for w in words if "logprob" in w]
+    return round(float(math.exp(np.mean(lps))), 4) if lps else None
+
+
+# ---------------------------------------------------------------- whole specs
+def check_slots(lines, slots, words=None, tail_s=1.5, max_gap=3.0, pads=(0.0, 0.0)):
+    """Every placed line of one voice: the cut it really makes (start - pad_before, end + pad_after, with `pads`
+    as the renderer's defaults when a slot sets none), whether it splits a line or its tail, and, given raw words,
+    any dead air inside it."""
+    out = []
+    for i, s in enumerate(slots):
+        a, b = s["start"] - s.get("pad_before_s", pads[0]), s["end"] + s.get("pad_after_s", pads[1])
+        r = check_cut(lines, a, b, tail_s=tail_s)
+        gaps = dead_air(words, s["start"], s["end"], max_gap) if words is not None else []
+        out.append({"slot": i, "at_bar": s.get("at_bar"), "cut": [round(a, 2), round(b, 2)], "status": r["status"],
+                    "issues": r["issues"] + [f"{g['seconds']} s with no words ({g['from']}-{g['to']})" for g in gaps],
+                    "reason": r.get("reason")})
+    return out
+
+
+def _transcript(words_dirs, file):
+    for d in words_dirs:
+        f = d / "transcripts" / f"{Path(file).stem}.json"
+        if f.is_file():
+            return json.loads(f.read_text(encoding="utf-8"))
+    return None
+
+
+def _original_for(key, spec):
+    """The library recording a spec source came from: the source itself, or what draft separated it from."""
+    drafted = (spec.get("notes") or {}).get("drafted_from") or {}
+    role = "vocal" if key in ("vox", "vocal") else "drop" if key.startswith("drop") else key
+    return drafted.get(role) or spec["sources"][key]["file"]
+
+
+def check_spec(spec_path, beats_for=None):
+    """Phrase and timing checks for every voice and every beat-locked source a spec uses.
+    `beats_for(file) -> (beats, downbeats, label)` supplies tracked beats (default: the music catalog)."""
+    import automix                      # pad defaults live with the renderer that applies them
+    spec_path = Path(spec_path)
+    spec = json.loads(spec_path.read_text(encoding="utf-8-sig"))
+    # A run's spec sits in <job>/runs/<id>/ and old specs name a job folder that has since moved: look there too.
+    dirs = [Path(spec.get("out_dir") or spec_path.parent) / "words"] + [p / "words" for p in list(spec_path.parents)[:3]]
+    report = {"spec": str(spec_path), "voices": {}, "timing": [], "problems": 0}
+    for voice in ("vocal", "speech", "speech2"):
+        block = spec.get(voice)
+        if not isinstance(block, dict) or not block.get("slots"):
+            continue
+        speech = voice.startswith("speech")
+        # The cut the renderer really makes: its default pads unless the voice or the slot sets its own. A sung
+        # line needs its held note's decay; a spoken one only a short room tail.
+        cfg = {**(automix.SPEECH_DEFAULTS if speech else automix.VOCAL_DEFAULTS), **block}
+        # A slot may name its own source (two speakers in one speech part): judge it by that voice's words.
+        by_source = {}
+        for slot in block["slots"]:
+            by_source.setdefault(slot.get("source", block["source"]), []).append(slot)
+        for src, slots in by_source.items():
+            file = spec["sources"][src]["file"]
+            payload = _transcript(dirs, file)
+            lines = aw.sentences(payload) if payload else None
+            words = payload["words"] if payload and speech else None
+            rows = check_slots(lines, slots, words=words, tail_s=SPEECH_TAIL_S if speech else SUNG_TAIL_S,
+                               pads=(cfg["pad_before_s"], cfg["pad_after_s"]))
+            report["voices"][voice if src == block["source"] else f"{voice} ({src})"] = {
+                "file": file, "transcript": payload is not None,
+                "confidence": transcript_confidence(payload) if payload else None, "slots": rows}
+            report["problems"] += sum(bool(r["issues"]) or r["status"] == "unverified" for r in rows)
+    bpb = spec.get("beats_per_bar", 4)
+    beats_for = beats_for or _beats_from_catalog
+    for k, entry in enumerate(spec.get("beds", [])):
+        for key in entry["sources"]:
+            s = spec["sources"][key]
+            if "beat_s" not in s:
+                continue
+            first = s["offset_s"] + s["beat_s"] * (s.get("downbeat_index", 0) + bpb * entry["from_bar"])
+            t0, t1 = first, first + s["beat_s"] * bpb * entry["bars"]
+            try:
+                beats, downbeats, label = beats_for(_original_for(key, spec))
+            except LookupError as e:
+                report["timing"].append({"bed": k, "source": key, "span": [round(t0, 2), round(t1, 2)], "reliable": None, "reasons": [str(e)]})
+                report["problems"] += 1
+                continue
+            t = timing(beats, downbeats, t0, t1, target_bpm=60.0 / s["beat_s"])
+            off = t["reading"]["stretch_pct"] if t["reading"] and "stretch_pct" in t["reading"] else None
+            if off is not None and abs(off) > 1.0:
+                t["reasons"].append(f"the spec's grid ({60 / s['beat_s']:.2f} BPM) disagrees with the tracked beats by {off:+.1f}%")
+                t["reliable"] = False
+            report["timing"].append({"bed": k, "source": key, "from": label, "span": [round(t0, 2), round(t1, 2)],
+                                     "bpm": t["bpm"], "reliable": t["reliable"], "reasons": t["reasons"], "warnings": t["warnings"]})
+            report["problems"] += not t["reliable"]
+    return report
+
+
+def _beats_from_catalog(file):
+    a, p = _catalog_beats(file)
+    return p["beats"], p["downbeats"], f"{a['analyzer']} {a['version'][:24]}"
+
+
+def format_report(r):
+    out = [f"spec: {r['spec']}"]
+    for voice, v in r["voices"].items():
+        conf = f", word confidence {v['confidence']:.2f}" if v["confidence"] is not None else ""
+        out.append(f"{voice}: {Path(v['file']).name} ({'transcript' if v['transcript'] else 'NO transcript'}{conf})")
+        for s in v["slots"]:
+            mark = "ok" if s["status"] == "ok" and not s["issues"] else s["status"].upper() if s["status"] == "unverified" else "PROBLEM"
+            out.append(f"  bar {s['at_bar']} cut {s['cut'][0]}-{s['cut'][1]}: {mark}" + "".join(f"\n      - {i}" for i in s["issues"])
+                       + (f"\n      - {s['reason']}" if s.get("reason") else ""))
+    seen = set()
+    for t in r["timing"]:
+        key = (t["source"], tuple(t["span"]))
+        if key in seen:
+            continue
+        seen.add(key)
+        mark = "ok" if t["reliable"] else "UNKNOWN" if t["reliable"] is None else "UNRELIABLE"
+        out.append(f"timing {t['source']} {t['span'][0]}-{t['span'][1]} s: {mark}" + (f" ({t['bpm']} BPM)" if t.get("bpm") else "")
+                   + "".join(f"\n      - {x}" for x in t["reasons"] + t.get("warnings", [])))
+    out.append(f"{r['problems']} problem(s). Listening decides musical quality; this only checks words and grids.")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- CLI
+def _catalog_beats(file):
+    """Beats and downbeats for a recording from the music catalog (no re-analysis). Prefers the tracker run
+    with the most beats; says which analysis it used."""
+    import catalog
+    import recordings
+    db = recordings.default_db()
+    rid = recordings.resolve(db, str(file))["recording"]       # an old path is followed by content, never by name
+    best = None
+    for a in catalog.analyses(db, rid):
+        p = catalog.load_payload(db, a["id"])
+        if p.get("beats") and p.get("downbeats") and (best is None or len(p["beats"]) > len(best[1]["beats"])):
+            best = (a, p)
+    if best is None:
+        raise LookupError(f"{file}: no beats in the catalog; run an analysis first")
+    return best
+
+
+def main(argv):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    if len(argv) >= 4 and argv[0] == "timing":
+        a, p = _catalog_beats(argv[1])
+        target = float(argv[argv.index("--bpm") + 1]) if "--bpm" in argv else None
+        t = timing(p["beats"], p["downbeats"], float(argv[2]), float(argv[3]), target_bpm=target)
+        print(f"beats from {a['analyzer']} {a['version'][:40]}")
+        print(json.dumps(t, indent=1))
+        return 0 if t["reliable"] else 1
+    if len(argv) >= 2 and argv[0] == "check":
+        worst = 0
+        for f in argv[1:]:
+            r = check_spec(f)
+            print(format_report(r))
+            worst = max(worst, 1 if r["problems"] else 0)
+        return worst
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
