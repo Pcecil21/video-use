@@ -314,6 +314,33 @@ class CompetingLead(unittest.TestCase):
         self.assertFalse(r["clear"])
         self.assertTrue(r["masked_bars"] and r["melody_bars"], r)
 
+    def test_music_answering_between_sung_phrases_is_not_competing(self):
+        # PR #4 review: the voice sings the first half of each bar, the music answers in the second half at the
+        # same level. They never overlap, so nothing is covered.
+        import soundfile as sf
+        d = self.run_dir(lambda t: 0.0 * t)
+        t = np.arange(int(8 * self.BAR * SR)) / SR
+        first, second = (t % self.BAR) < self.BAR / 2, (t % self.BAR) >= self.BAR / 2
+        voice = 0.2 * np.sin(2 * np.pi * 440 * t) * first
+        answer = 0.2 * np.sin(2 * np.pi * 659.25 * t) * second
+        sf.write(d / "lane-vocals.wav", np.stack([voice, voice], 1), SR)
+        sf.write(d / "lane-music.wav", np.stack([answer, answer], 1), SR)
+        r = ps.competing_lead(d)
+        self.assertTrue(r["clear"], r)
+        self.assertEqual(r["masked_bars"], [])
+
+    def test_a_line_that_changes_note_on_each_bar_line_is_seen_moving(self):
+        # PR #4 review: one held note per bar, a new note at every bar line, 5 dB under the voice. Judged bar by
+        # bar in isolation it never moved.
+        notes = [523.25, 587.33, 659.25, 698.46]
+
+        def melody(t):
+            f = np.array([notes[int(x / self.BAR) % 4] for x in t])
+            return 0.2 * 10 ** (-5 / 20) * np.sin(2 * np.pi * np.cumsum(f) / SR)
+        r = ps.competing_lead(self.run_dir(melody))
+        self.assertEqual(r["masked_bars"], [])
+        self.assertGreaterEqual(len(r["melody_bars"]), 4, r)
+
     def test_check_on_a_rendered_run_includes_the_lead_check(self):
         d = self.run_dir(lambda t: 0.02 * np.sin(2 * np.pi * 130.81 * t))
         (d / "spec.json").write_text(json.dumps({"out_dir": str(d), "sources": {}}))

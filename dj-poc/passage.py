@@ -373,51 +373,64 @@ MELODY_LEVEL_DB = -6.0            # a moving line quieter than this under the vo
 SUNG_DBFS = -40.0
 
 
-def _band_db(y, sr, band):
+HOP = 512
+
+
+def _band_power(y, sr, band):
+    """Power in `band` for every analysis frame (n_fft 2048, hop 512)."""
     import librosa
-    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=512)) ** 2
+    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=HOP)) ** 2
     f = librosa.fft_frequencies(sr=sr, n_fft=2048)
-    return float(10 * np.log10(S[(f >= band[0]) & (f <= band[1])].sum() + 1e-12))
+    return S[(f >= band[0]) & (f <= band[1])].sum(axis=0)
 
 
-def _note_changes(y, sr, min_s=0.15):
-    """How many times a predominant pitch moves to a new note and stays there (a held chord: none)."""
+def _note_starts(y, sr, min_s=0.15):
+    """Frames where the music's predominant pitch arrives on a new note and holds it for `min_s`, tracked once
+    over the whole lane so a change on a bar line is seen (a held chord yields none)."""
     import librosa
-    f0, voiced, _ = librosa.pyin(y, fmin=150, fmax=1200, sr=sr, frame_length=2048, hop_length=512)
-    hop_s = 512 / sr
-    if np.mean(voiced) < 0.4:
-        return 0
+    f0, voiced, _ = librosa.pyin(y, fmin=150, fmax=1200, sr=sr, frame_length=2048, hop_length=HOP)
     notes = np.where(voiced, np.round(librosa.hz_to_midi(np.nan_to_num(f0, nan=1.0))), -1)
-    runs, cur, n = [], notes[0], 0
-    for x in notes:
-        if x == cur:
-            n += 1
-        else:
-            runs.append((cur, n))
-            cur, n = x, 1
-    runs.append((cur, n))
-    held = [x for x, k in runs if x >= 0 and k * hop_s >= min_s]
-    return sum(1 for a, b in zip(held, held[1:]) if a != b)
+    need = max(1, int(round(min_s * sr / HOP)))
+    starts, prev, i = [], None, 0
+    while i < len(notes):
+        j = i
+        while j < len(notes) and notes[j] == notes[i]:
+            j += 1
+        if notes[i] >= 0 and j - i >= need:
+            if prev is not None and notes[i] != prev:
+                starts.append(i)
+            prev = notes[i]
+        i = j
+    return np.array(starts, dtype=int), len(notes)
 
 
 def competing_lead(run_dir):
-    """Phase 3d, on a rendered run's own lanes (real levels, real processing): for every sung bar, does the
-    music cover the voice in its range, and does the music carry a moving melodic line of its own while the
-    voice sings? Both are reasons a vocal sounds buried or two songs sound at once."""
+    """Phase 3d, on a rendered run's own lanes (real levels, real processing): while the voice is actually
+    singing in each bar, does the music cover it in its range, and does the music move to new notes of its own?
+    Only frames where the voice sounds are judged, so music answering between phrases is not counted."""
     import librosa
     run_dir = Path(run_dir)
     bar = json.loads((run_dir / "render_info.json").read_text())["bar_s"]
     sr = 22050
     v = librosa.load(run_dir / "lane-vocals.wav", sr=sr, mono=True)[0]
     m = librosa.load(run_dir / "lane-music.wav", sr=sr, mono=True)[0]
+    n_fr = min(len(v), len(m)) // HOP + 1
+    rms = librosa.feature.rms(y=v, frame_length=2048, hop_length=HOP)[0]
+    active = 20 * np.log10(rms + 1e-12) > SUNG_DBFS
+    vp, mp = _band_power(v, sr, VOICE_BAND), _band_power(m, sr, VOICE_BAND)
+    starts, n_notes = _note_starts(m, sr)
+    n_fr = min(n_fr, len(active), len(vp), len(mp), n_notes)
+    is_start = np.zeros(n_fr, dtype=bool)
+    is_start[starts[starts < n_fr]] = True
+    per_bar = bar * sr / HOP
     rows, masked, melody = [], [], []
-    for k in range(int(len(v) / sr // bar)):
-        a, b = int(k * bar * sr), int((k + 1) * bar * sr)
-        vs, ms = v[a:b], m[a:b]
-        if 10 * np.log10(np.mean(vs ** 2) + 1e-12) < SUNG_DBFS:
+    for k in range(int(n_fr // per_bar)):
+        fr = slice(int(k * per_bar), int((k + 1) * per_bar))
+        act = active[fr]
+        if act.sum() < per_bar / 4:                      # less than a beat of singing in this bar
             continue
-        rel = _band_db(ms, sr, VOICE_BAND) - _band_db(vs, sr, VOICE_BAND)
-        moves = _note_changes(ms, sr) if rel >= MELODY_LEVEL_DB else 0
+        rel = float(10 * np.log10(mp[fr][act].sum() + 1e-12) - 10 * np.log10(vp[fr][act].sum() + 1e-12))
+        moves = int(is_start[fr][act].sum()) if rel >= MELODY_LEVEL_DB else 0
         rows.append({"bar": k, "music_vs_voice_db": round(rel, 1), "melody_moves": moves})
         if rel >= MASK_DB:
             masked.append(k)
@@ -426,9 +439,9 @@ def competing_lead(run_dir):
     n = len(rows)
     reasons = []
     if n and len(masked) / n > 0.25:
-        reasons.append(f"in {len(masked)} of {n} sung bars the music is within {-MASK_DB:.0f} dB of the voice in its range")
+        reasons.append(f"in {len(masked)} of {n} sung bars the music is within {-MASK_DB:.0f} dB of the voice in its range while it sings")
     if n and len(melody) / n > 0.25:
-        reasons.append(f"in {len(melody)} of {n} sung bars the music carries its own moving line near the voice's level")
+        reasons.append(f"in {len(melody)} of {n} sung bars the music moves to new notes of its own near the voice's level while it sings")
     return {"sung_bars": n, "masked_bars": masked, "melody_bars": melody, "clear": bool(n) and not reasons,
             "reasons": reasons, "bars": rows}
 
