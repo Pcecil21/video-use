@@ -219,3 +219,19 @@ Real renders (archive paths remapped for this evaluation only):
 
 The rated renders agree with the check, but that is three verdicts; the weighting is still provisional and
 the gate may refuse drafts Pete would like. `--allow-clash` is the way through, with the reason recorded.
+
+### Phase 3 pickups per slot and 3d competing lead (2026-12-02)
+
+- `passage.slot_pickups`: for a beat-locked vocal, the source downbeat each placed line leads into (from the
+  original song's tracked downbeats) and whether it lands on a mix bar line (tolerance 0.25 beat). Real specs:
+  Draft-Trio-02, Closer to the Stars 2570d205b1 and Miles Away place every line's downbeat on the bar; in
+  Draft-Trio-01, 13 of 15 Holocene lines land about two beats (half a bar) off. HANDOFF already recorded that
+  Holocene's bar phase rested on a 2-to-1 tracker vote: draft's phase and the tracked downbeats disagree there,
+  and the check now says so. That render is unrated. We Coming and Zach 28 vocals float (not beat-locked).
+- `passage.competing_lead(run)`: on a rendered run's lanes, per sung bar, music level against the voice in
+  300-3400 Hz (masked when within 3 dB) and a moving melodic line in the music near the voice's level (pyin
+  note changes; a held chord is not a line). Real runs: Closer 2570d205b1 ("underwater"), its dry rework,
+  We Coming 68d6179d87 (4/5), Zach 28 (rejected) and Miles Away (rejected) are all clear, the music a median
+  8-12 dB under the voice in its range. "Underwater" described the vocal's own processing, not the music; no
+  feedback in the archive names a competing lead, so this check has no listening verdict to confirm it yet.
+- Both are in `passage.py check`; `passage.py lead <run>` runs the lead check alone.
