@@ -1,0 +1,25 @@
+{
+ "about": "Real one-shot samples from the VCSL library (github.com/sgossner/VCSL, CC0 1.0). samples_dir is where they were downloaded on this machine; the licence file sits in that folder. A spec sets pitches for tuned samples with kit_tuning, because the right note depends on the mix's key.",
+ "samples_dir": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/v4/samples",
+ "samples": {
+  "kick_cajon": {"files": ["Cajon/Cajon_hit3_f_rr1.wav", "Cajon/Cajon_hit3_f_rr2.wav"], "f_range": [55, 130], "tail": 0.45},
+  "frame": {"files": ["Frame Drum/HDrumL_Hit_v3_rr1_Sum.wav", "Frame Drum/HDrumL_Hit_v3_rr2_Sum.wav"], "f_range": [60, 140], "tail": 1.6},
+  "claps": {"files": ["Claps/Clap_rr1.wav", "Claps/Clap_rr2.wav", "Claps/Clap_rr3.wav", "Claps/Clap_rr4.wav", "Claps/Clap_rr5.wav", "Claps/Clap_rr6.wav"], "tail": 0.5},
+  "hat_closed": {"files": ["Hi-Hat Cymbal/HiHat_Close_rr1_Mid.wav", "Hi-Hat Cymbal/HiHat_Close_rr2_Mid.wav", "Hi-Hat Cymbal/HiHat_HitC_v2_rr1_Mid.wav", "Hi-Hat Cymbal/HiHat_HitC_v2_rr2_Mid.wav"], "tail": 0.22},
+  "hat_open": {"files": ["Hi-Hat Cymbal/HiHat_HitOC_rr5_Mid.wav"], "tail": 0.6},
+  "shaker_down": {"files": ["Shaker, Small/Mid_ShakerHighFaster_Down_rr1.wav", "Shaker, Small/Mid_ShakerHighFaster_Down_rr2.wav", "Shaker, Small/Mid_ShakerLowFaster_Down_rr1.wav", "Shaker, Small/Mid_ShakerLowFaster_Down_rr2.wav"]},
+  "shaker_up": {"files": ["Shaker, Small/Mid_ShakerHighFaster_Up_rr1.wav", "Shaker, Small/Mid_ShakerHighFaster_Up_rr2.wav", "Shaker, Small/Mid_ShakerLowFaster_Up_rr1.wav", "Shaker, Small/Mid_ShakerLowFaster_Up_rr2.wav"]},
+  "shaker_roll": {"files": ["Shaker, Small/Mid_Shaker_Roll_Fast_rr2.wav"]},
+  "tambourine": {"files": ["Tambourine 1/Tamb1_Hit_v1_rr1_Mid.wav"], "tail": 0.9},
+  "impact": {"files": ["Bass Drum 2/bassdrum_hit_f.wav"], "f_range": [30, 70], "f_win": [0.0, 1.5], "tail": 5.0},
+  "crash": {"files": ["Suspended Cymbal 1/susCymb1_hit_f1.wav"], "tail": 8.0},
+  "crash_soft": {"files": ["Suspended Cymbal 1/susCymb1_hit_pp1.wav"], "tail": 6.0},
+  "swell_long": {"files": ["Suspended Cymbal 1/susCymb1_cresc_7.5s.wav"], "trim": false},
+  "swell_short": {"files": ["Suspended Cymbal 1/susCymb1_cresc_4s.wav"], "trim": false},
+  "chime_up": {"files": ["Mark Trees/windchimes_asc1.wav"]},
+  "chime_down": {"files": ["Mark Trees/windchimes_desc1.wav"]},
+  "chime_slow_up": {"files": ["Mark Trees/windchimes_slowAsc1.wav"]},
+  "chime_slow_down": {"files": ["Mark Trees/windchimes_slowDesc1.wav"]},
+  "ocean": {"files": ["Ocean Drum/OceanDrum_Sus_2_Mid.wav"]}
+ }
+}

@@ -1,0 +1,13 @@
+numpy>=1.26,<2.3
+scipy>=1.13,<1.17
+soundfile>=0.12,<0.14
+librosa==0.11.0
+scenedetect==0.6.7.1
+opencv-python-headless>=4.10,<4.13
+google-genai>=1.56,<2
+torch==2.8.0
+torchaudio==2.8.0
+beat-this==1.1.0
+transformers==4.57.6
+silero-vad==6.3
+filelock>=3.16,<4

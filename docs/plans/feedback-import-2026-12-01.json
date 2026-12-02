@@ -1,0 +1,122 @@
+{
+ "about": "One-time import for dj-poc/feedback.py (run AFTER `feedback.py import-logs`). Holds what the logs do not: the original songs inside hand-built renders (read from each job's render scripts), feedback Pete gave that exists only in HANDOFF.md prose (wording copied exactly as HANDOFF quotes it, so wording_kind is recorded_by_agent, or paraphrase where HANDOFF paraphrased), and an agent's category reading of each complaint (categories_by=agent: a hypothesis, not Pete's words). No ratings are added here.",
+ "entries": [
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Intro_Mashup.mp3",
+   "job": "Mashup-Al-Green-The-xx-01",
+   "sources": [["vocal", "D:/Music/Al Green - Tired of Being Alone.mp3"], ["backing", "D:/Music/The xx - Intro.mp3"]],
+   "feedback": [{
+    "who": "Pete", "wording": "sounds like two separate recordings are being played… not mixed or produced.",
+    "wording_kind": "recorded_by_agent", "status": "rejected",
+    "source": "HANDOFF.md, checkpoint 2026-11-29 'Al Green × The xx mashup v2 after Pete's review'",
+    "categories": ["cohesion", "timing"], "categories_by": "agent",
+    "hypothesis": "Measured after the review: the Intro beat grid was broken before ~37 s, so the vocal was squeezed up to 26% and up to 270 ms off the pulse; two 14-beat turnarounds put the vocal half a bar out of phase from ~0:39 to ~1:35; the records are tuned ~26 cents apart."
+   }]
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Intro_Mashup_v2.mp3",
+   "job": "Mashup-Al-Green-The-xx-01",
+   "parent": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Intro_Mashup.mp3",
+   "sources": [["vocal", "D:/Music/Al Green - Tired of Being Alone.mp3"], ["backing", "D:/Music/The xx - Intro.mp3"]],
+   "feedback": [{
+    "who": "Pete", "wording": "sits together", "wording_kind": "recorded_by_agent", "status": "partially_improved",
+    "source": "HANDOFF.md, checkpoint 2026-11-29 'Al Green × The xx soul-house remix v3'",
+    "comparison": "Heard as cohesive after v1 was heard as two separate recordings; Pete then asked for a commercial-sounding version, so not an approval.",
+    "compared_to": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Intro_Mashup.mp3"
+   }]
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Soul_House_Remix_v3.mp3",
+   "job": "Mashup-Al-Green-The-xx-01",
+   "parent": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Intro_Mashup_v2.mp3",
+   "sources": [["vocal", "D:/Music/Al Green - Tired of Being Alone.mp3"], ["backing", "D:/Music/The xx - Intro.mp3"]],
+   "feedback": [
+    {"who": "Pete", "wording": "The drums sound cheap, use real samples", "wording_kind": "recorded_by_agent", "status": "no_verdict",
+     "source": "HANDOFF.md, checkpoint 2026-11-29 'Al Green × The xx saudade remix v4' (note 1)",
+     "categories": ["instrumentation"], "categories_by": "agent", "hypothesis": "All drums, risers and stabs in v3 were synthesized."},
+    {"who": "Pete", "wording": "more ethereal with a feeling of saudade.", "wording_kind": "recorded_by_agent", "status": "no_verdict",
+     "source": "HANDOFF.md, checkpoint 2026-11-29 'Al Green × The xx saudade remix v4' (note 2)",
+     "categories": ["emotion"], "categories_by": "agent"}
+   ]
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Saudade_Remix_v4.mp3",
+   "job": "Mashup-Al-Green-The-xx-01",
+   "parent": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Mashup-Al-Green-The-xx-01/audio/Al_Green_x_The_xx_Soul_House_Remix_v3.mp3",
+   "sources": [["vocal", "D:/Music/Al Green - Tired of Being Alone.mp3"], ["backing", "D:/Music/The xx - Intro.mp3"]]
+  },
+  {
+   "run": "D:/Videos/DJ-Blend-PoC-from-C-20261130/We-Coming-01/runs/3b5fc233f3",
+   "job": "We-Coming-01",
+   "feedback": [{
+    "who": "Pete", "wording": "higher love was cut awkwardly", "wording_kind": "recorded_by_agent", "status": "no_verdict",
+    "source": "HANDOFF.md, checkpoint 2026-11-29 'New song with motivational speech' (revision after Pete's review)",
+    "categories": ["timing"], "categories_by": "agent",
+    "hypothesis": "Sung phrases were cut at breaths inside a phrase and had no tail; fixed in commit e1e77d8 (join breaths under 0.8 s, up to 1.5 s tail)."
+   }]
+  },
+  {
+   "run": "D:/Videos/DJ-Blend-PoC-from-C-20261130/We-Coming-01/runs/b1da477e07",
+   "job": "We-Coming-01",
+   "feedback": [{
+    "who": "Pete", "wording": "the cut over to higher love is not natural", "wording_kind": "recorded_by_agent", "status": "no_verdict",
+    "source": "HANDOFF.md, checkpoint 2026-11-29 'New song with motivational speech' (second revision)",
+    "categories": ["cohesion", "structure"], "categories_by": "agent",
+    "hypothesis": "Measured: the singer first appeared at full level on the drop-1 downbeat, 16 s after the last spoken line, in a free 89 BPM tempo over a 124 BPM beat; key and tuning were fine."
+   }]
+  },
+  {
+   "run": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Closer-to-the-Stars/runs/2570d205b1",
+   "job": "Closer-to-the-Stars",
+   "feedback": [{
+    "who": "Pete", "wording": "still sounds underwater and Kendrick lacks string backing", "wording_kind": "paraphrase", "status": "no_verdict",
+    "source": "HANDOFF.md, checkpoint 2026-11-30 'Closer to the Stars: clarity and strings revision' (HANDOFF paraphrases: 'Pete reports ...')",
+    "categories": ["vocal_clarity", "instrumentation"], "categories_by": "agent",
+    "hypothesis": "The spec used the polished vocal and dark ambience and had no string instruments."
+   }]
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Preview-01/Nine Ball - Born Slippy - 45s.mp3",
+   "job": "Nine-Ball-Preview-01",
+   "sources": [["vocal", "D:/Music/Zach Bryan - Nine Ball.mp3"], ["drums", "D:/Music/Underworld - Born Slippy (Nuxx).mp3"],
+               ["speech", "D:/Music/Any Given Sunday ｜ Locker Room Speech ｜ Warner Bros. Rewind.mp3"]],
+   "annotate": {"categories": ["emotion", "drop_impact"]}
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Emotion-02/Nine Ball - Emotional Drop Preview.mp3",
+   "job": "Nine-Ball-Emotion-02",
+   "sources": [["vocal", "D:/Music/Zach Bryan - Nine Ball.mp3"], ["drums", "D:/Music/Underworld - Born Slippy (Nuxx).mp3"],
+               ["speech", "D:/Music/Any Given Sunday ｜ Locker Room Speech ｜ Warner Bros. Rewind.mp3"]]
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Timing-04/Nine Ball - Timing Repair.mp3",
+   "job": "Nine-Ball-Timing-04",
+   "parent": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Emotion-02/Nine Ball - Emotional Drop Preview.mp3",
+   "sources": [["vocal", "D:/Music/Zach Bryan - Nine Ball.mp3"], ["drums", "D:/Music/Underworld - Born Slippy (Nuxx).mp3"],
+               ["speech", "D:/Music/Any Given Sunday ｜ Locker Room Speech ｜ Warner Bros. Rewind.mp3"]]
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Lights-05/Nine Ball - Tsunami - New Direction.mp3",
+   "job": "Nine-Ball-Lights-05",
+   "sources": [["vocal", "D:/Music/Zach Bryan - Nine Ball.mp3"], ["electronic", "D:/Music/DVBBS & Borgeous - Tsunami (Music Video).mp3"],
+               ["speech", "D:/Music/Any Given Sunday ｜ Locker Room Speech ｜ Warner Bros. Rewind.mp3"]],
+   "annotate": {"categories": ["cohesion"],
+                "hypothesis": "Tsunami brought its own harmony, hook and drop, so the record had two harmonic and rhythmic identities handing over rather than one song."}
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Unified-06/Nine Ball - One Song.mp3",
+   "job": "Nine-Ball-Unified-06",
+   "sources": [["vocal", "D:/Music/Zach Bryan - Nine Ball.mp3"],
+               ["speech", "D:/Music/Any Given Sunday ｜ Locker Room Speech ｜ Warner Bros. Rewind.mp3"]],
+   "annotate": {"categories": ["drop_impact"],
+                "hypothesis": "Continuity came from keeping Nine Ball's own harmony and rhythm; the 'drop' is reinforcement of the same material with no new hook, harmonic arrival or instrumental response."}
+  },
+  {
+   "audio": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Drop-07/Nine Ball - Stronger Drop.mp3",
+   "job": "Nine-Ball-Drop-07",
+   "parent": "D:/Videos/DJ-Blend-PoC-from-C-20261130/Nine-Ball-Unified-06/Nine Ball - One Song.mp3",
+   "sources": [["vocal", "D:/Music/Zach Bryan - Nine Ball.mp3"],
+               ["speech", "D:/Music/Any Given Sunday ｜ Locker Room Speech ｜ Warner Bros. Rewind.mp3"]]
+  }
+ ]
+}

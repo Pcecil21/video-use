@@ -1,0 +1,4 @@
+interface:
+  display_name: "DJ Mix"
+  short_description: "Plan and render DJ mixes, remixes, and beats"
+  default_prompt: "Use $dj-mix to plan and render a DJ mix from my audio files."
