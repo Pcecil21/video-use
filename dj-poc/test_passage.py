@@ -168,6 +168,57 @@ class Harmony(unittest.TestCase):
         self.assertIsNone(r["compatible"])                          # too little evidence to call it either way
 
 
+SR = 22050
+HZ = {p: 261.63 * 2 ** (p / 12) for p in range(12)}          # C4 .. B4
+
+
+def tones(pcs_per_bar, bar_s, sr=SR, amp=0.15):
+    """A synthetic part: one chord (or note) per bar, sustained."""
+    t = np.arange(int(bar_s * sr)) / sr
+    return np.concatenate([amp * sum(np.sin(2 * np.pi * HZ[p % 12] * t) for p in pcs) / len(pcs) for pcs in pcs_per_bar])
+
+
+class OverlapHarmony(unittest.TestCase):
+    """The vocal line against what actually plays under it, bar by bar, with each source's planned pitch shift."""
+
+    BAR = 2.0                                                    # 120 BPM, 4/4
+
+    def make(self, bed_bars, pitch_st=0.0):
+        import soundfile as sf
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        sf.write(d / "vocal.wav", tones([[0, 4, 7]] * 8, self.BAR), SR)           # sings C-E-G for 8 bars
+        sf.write(d / "bed.wav", tones(bed_bars, self.BAR), SR)
+        return {"bpm": 120.0, "beats_per_bar": 4,
+                "sources": {"vox": {"file": str(d / "vocal.wav")},
+                            "bed": {"file": str(d / "bed.wav"), "beat_s": 0.5, "offset_s": 0.0, "downbeat_index": 0, "pitch_st": pitch_st},
+                            "drop_drums": {"file": str(d / "bed.wav"), "beat_s": 0.5, "offset_s": 0.0, "downbeat_index": 0}},
+                "beds": [{"sources": ["bed"], "at_bar": 0, "from_bar": 0, "bars": 8},
+                         {"sources": ["drop_drums"], "at_bar": 0, "from_bar": 0, "bars": 8}],
+                "vocal": {"source": "vox", "slots": [{"at_bar": 0, "start": 0.0, "end": 8 * self.BAR, "offset_beats": 0.0}]}}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_a_vocal_over_its_own_chord_is_compatible(self):
+        r = ps.overlap_harmony(self.make([[0, 4, 7]] * 8))
+        self.assertTrue(r["bed"]["compatible"], r)
+
+    def test_a_bed_that_moves_to_a_clashing_chord_every_other_bar_is_not(self):
+        r = ps.overlap_harmony(self.make([[0, 4, 7], [6, 10, 1]] * 4))   # C major / F# major
+        self.assertFalse(r["bed"]["compatible"], r)
+
+    def test_the_sources_planned_pitch_shift_is_applied(self):
+        d_major = [[2, 6, 9]] * 8
+        self.assertFalse(ps.overlap_harmony(self.make(d_major))["bed"]["compatible"])
+        self.assertTrue(ps.overlap_harmony(self.make(d_major, pitch_st=-2.0))["bed"]["compatible"])
+
+    def test_drums_are_not_judged_for_harmony(self):
+        r = ps.overlap_harmony(self.make([[0, 4, 7]] * 8))
+        self.assertNotIn("drop", r)
+
+
 XX = Path(r"D:\Music\The xx - Intro.mp3")
 
 

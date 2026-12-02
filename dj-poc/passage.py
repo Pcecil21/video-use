@@ -255,6 +255,82 @@ def bar_chroma(path, start_s, bar_s, bars, sr=22050):
     return [ch[:, int(k * per):max(int(k * per) + 1, int((k + 1) * per))].mean(axis=1) for k in range(bars)]
 
 
+def _audio_cache():
+    import librosa
+    cache = {}
+
+    def chroma_at(file, t0, dur, sr=22050):
+        """Chroma of one window of a file (the file is decoded once per check). A path an old spec names that
+        no longer exists is followed to the same audio by content (recordings.resolve), never by name."""
+        if file not in cache:
+            live = file
+            if not Path(file).is_file():
+                import recordings
+                live = recordings.resolve(recordings.default_db(), str(file))["path"]
+            cache[file] = librosa.load(live, sr=sr, mono=True)[0]
+        y = cache[file][max(0, int(t0 * sr)): max(0, int((t0 + dur) * sr))]
+        if len(y) < sr // 4 or float(np.mean(y ** 2)) < 1e-9:
+            return np.zeros(12)
+        return librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=512).mean(axis=1)
+    return chroma_at
+
+
+def overlap_harmony(spec):
+    """The sung line against the harmony actually under it, bar by bar of the mix.
+
+    For every whole mix bar a vocal slot plays, the vocal's chroma (from its own timeline, at its stretch) is
+    compared with the summed chroma of the harmonic sources playing that bar (anything but drums), each moved by
+    its planned `pitch_st`. Bars are grouped by what is under the voice: "bed" (verses) or "drop" (hooks over the
+    drop song). Returns {group: harmony() result + "mix_bars"}; a group with too few bars is reported unknown."""
+    bpb = spec.get("beats_per_bar", 4)
+    mix_bar = 60.0 / spec["bpm"] * bpb
+    src = spec["sources"]
+    vox = src[spec["vocal"]["source"]]
+    r = vox["beat_s"] / (60.0 / spec["bpm"]) if "beat_s" in vox else 1.0     # vocal seconds per mix second
+    chroma_at = _audio_cache()
+    harmonic = [e for e in spec.get("beds", []) if any("drums" not in k for k in e["sources"])]
+    groups = {}
+    for slot in spec["vocal"]["slots"]:
+        if slot.get("distant"):                                # a far-off tease is not heard as a lead over the chords
+            continue
+        t_mix0 = (slot["at_bar"] + slot.get("offset_beats", 0.0) / bpb) * mix_bar
+        t_mix1 = t_mix0 + (slot["end"] - slot["start"]) / r
+        # Judge the sung part of every bar the line touches (a line rarely fills whole bars: lines start on
+        # pickups and end mid-bar), when at least one beat of it is sung; the music is read over the same span.
+        for m in range(int(math.floor(t_mix0 / mix_bar)), int(math.ceil(t_mix1 / mix_bar))):
+            w0, w1 = max(t_mix0, m * mix_bar), min(t_mix1, (m + 1) * mix_bar)
+            if w1 - w0 < mix_bar / bpb:
+                continue
+            frac0, frac = (w0 - m * mix_bar) / mix_bar, (w1 - w0) / mix_bar
+            voice = chroma_at(vox["file"], slot["start"] + (w0 - t_mix0) * r, (w1 - w0) * r)
+            music, label = np.zeros(12), None
+            for e in harmonic:
+                if not e["at_bar"] <= m < e["at_bar"] + e["bars"]:
+                    continue
+                for k in e["sources"]:
+                    s = src[k]
+                    if "drums" in k or "beat_s" not in s:
+                        continue
+                    src_bar = s["beat_s"] * bpb
+                    t = s["offset_s"] + s["beat_s"] * (s.get("downbeat_index", 0) + bpb * (e["from_bar"] + m - e["at_bar"]))
+                    music += np.roll(chroma_at(s["file"], t + frac0 * src_bar, frac * src_bar), int(round(s.get("pitch_st", 0.0))))
+                    label = "drop" if k.startswith("drop") else (label or "bed")
+            if label:
+                g = groups.setdefault(label, {"voice": [], "music": [], "mix_bars": []})
+                g["voice"].append(voice)
+                g["music"].append(music)
+                g["mix_bars"].append(m)
+    out = {}
+    for label, g in groups.items():
+        res = harmony(g["voice"], g["music"])
+        for row in res["bars"]:
+            row["mix_bar"] = g["mix_bars"][row["bar"]]
+        res["clashing_bars"] = [g["mix_bars"][k] for k in res["clashing_bars"]]
+        res["reasons"] = [x.replace("bars clash (bars", "mix bars clash (bars") for x in res["reasons"]]
+        out[label] = res
+    return out
+
+
 # ---------------------------------------------------------------- whole specs
 def check_slots(lines, slots, words=None, tail_s=1.5, max_gap=3.0, pads=(0.0, 0.0)):
     """Every placed line of one voice: the cut it really makes (start - pad_before, end + pad_after, with `pads`
@@ -341,6 +417,13 @@ def check_spec(spec_path, beats_for=None):
             report["timing"].append({"bed": k, "source": key, "from": label, "span": [round(t0, 2), round(t1, 2)],
                                      "bpm": t["bpm"], "reliable": t["reliable"], "reasons": t["reasons"], "warnings": t["warnings"]})
             report["problems"] += not t["reliable"]
+    if spec.get("vocal", {}).get("slots") and any("beat_s" in s for s in spec["sources"].values()):
+        try:
+            report["harmony"] = {g: {k: r[k] for k in ("compatible", "clashing_bars", "judged_bars", "reasons")}
+                                 for g, r in overlap_harmony(spec).items()}
+        except LookupError as e:                         # a source file cannot be found by content
+            report["harmony"] = {"all": {"compatible": None, "clashing_bars": [], "judged_bars": 0, "reasons": [str(e)]}}
+        report["problems"] += sum(h["compatible"] is not True for h in report["harmony"].values())
     return report
 
 
@@ -367,7 +450,11 @@ def format_report(r):
         mark = "ok" if t["reliable"] else "UNKNOWN" if t["reliable"] is None else "UNRELIABLE"
         out.append(f"timing {t['source']} {t['span'][0]}-{t['span'][1]} s: {mark}" + (f" ({t['bpm']} BPM)" if t.get("bpm") else "")
                    + "".join(f"\n      - {x}" for x in t["reasons"] + t.get("warnings", [])))
-    out.append(f"{r['problems']} problem(s). Listening decides musical quality; this only checks words and grids.")
+    for g, h in r.get("harmony", {}).items():
+        mark = "ok" if h["compatible"] else "UNKNOWN" if h["compatible"] is None else "CLASHES"
+        out.append(f"harmony, vocal over {g}: {mark} ({len(h['clashing_bars'])} of {h['judged_bars']} sung bars clash)"
+                   + "".join(f"\n      - {x}" for x in h["reasons"]))
+    out.append(f"{r['problems']} problem(s). Listening decides musical quality; this only checks words, grids and chords.")
     return "\n".join(out)
 
 

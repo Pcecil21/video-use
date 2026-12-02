@@ -196,3 +196,26 @@ apart is rejected; real audio (The xx "Intro" against itself): in step 0/16 bars
 Not met yet: draft still accepts a key match on its own. The harmony check is a command and a function; it is
 not yet run on a spec's actual overlaps (vocal slot over bed, hook over drop) or used to refuse a draft. That
 wiring, pickups reported per slot, and 3d competing lead are the next steps.
+
+### Phase 3c on real overlaps (2026-12-01)
+
+`passage.overlap_harmony(spec)` compares the sung part of every bar a vocal line touches (at least one beat) with
+the harmonic sources under it (not drums), each at its planned pitch shift, grouped "bed" and "drop".
+`passage.py check` reports it; `automix draft` refuses a clash (spec kept as `spec.rejected.json`, exit 3) unless
+`--allow-clash "<reason>"`, which is stored in the spec notes.
+
+Real renders (archive paths remapped for this evaluation only):
+
+| Render | Pete | Vocal over bed | Vocal over drop |
+|---|---|---|---|
+| We Coming 68d6179d87 | 4/5 | ok, 2/10 bars | ok, 0/3 |
+| We Coming b1da477e07 | cut complaints | - | ok, 2/26 |
+| Zach 28 0b2f296871, b276fbb4c8 | rejected | clash, 8/23 | clash, 2/8 |
+| Miles Away (no waves) | rejected | clash, 7/24 | clash, 7/19 |
+| Draft-Trio-01 | unrated | clash, 7/19 | ok, 2/25 |
+| Draft-Trio-02 | unrated | ok, 2/12 | clash, 13/25 |
+| Closer to the Stars 2570d205b1 | "underwater", no harmony verdict | clash, 7/25 | clash, 11/42 |
+| Price of an Inch bbb158207c | unrated | clash, 4/10 | clash, 6/13 |
+
+The rated renders agree with the check, but that is three verdicts; the weighting is still provisional and
+the gate may refuse drafts Pete would like. `--allow-clash` is the way through, with the reason recorded.

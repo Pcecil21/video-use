@@ -627,7 +627,7 @@ def main(argv):
         import automix_draft
         opt = lambda flag: argv[argv.index(flag) + 1] if flag in argv else None
         if len(argv) < 4 or not opt("--out"):
-            print("usage: automix.py draft <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,s,...>] [--render]")
+            print("usage: automix.py draft <vocal song> <bed song> <drop song> --out <folder> [--vocal-stem <wav>] [--skip <s,s,...>] [--allow-clash '<reason>'] [--render]")
             return 2
         # Before any analysis or separation: was this relationship between songs already rejected by ear?
         import feedback
@@ -640,13 +640,18 @@ def main(argv):
             return 3
         skip = [float(x) for x in opt("--skip").split(",")] if opt("--skip") else []
         skip_speech = [float(x) for x in opt("--skip-speech").split(",")] if opt("--skip-speech") else []
-        spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
+        try:
+            spec = automix_draft.draft(argv[1], argv[2], argv[3], opt("--out"), vocal_stem=opt("--vocal-stem"), exclude=skip,
                                    speech=opt("--speech"), exclude_speech=skip_speech, speech2=opt("--speech2"),
                                    vocal_pins=automix_draft.parse_pins(opt("--vocal-lines")) if opt("--vocal-lines") else None,
                                    speech_pins=automix_draft.parse_pins(opt("--speech-lines")) if opt("--speech-lines") else None,
                                    speech2_pins=automix_draft.parse_pins(opt("--speech2-lines")) if opt("--speech2-lines") else None,
                                    separate_speech=[t for t, f in (("speech", "--separate-speech"), ("speech2", "--separate-speech2")) if f in argv],
-                                   hooks=[float(x) for x in opt("--hooks").split(",")] if opt("--hooks") else None)
+                                   hooks=[float(x) for x in opt("--hooks").split(",")] if opt("--hooks") else None,
+                                   allow_clash=opt("--allow-clash"))
+        except automix_draft.HarmonyClash as e:       # the key matched, the chords under the voice did not
+            print(f"refusing this draft: {e}")
+            return 3
         if gate["rejected"]:                         # keep the stated reason with the spec (notes do not change the sound)
             spec.setdefault("notes", {})["revisit"] = {"reason": gate["revisit"], "rejected_before": [h["artifact"] for h in gate["rejected"]]}
             (Path(opt("--out")) / "spec.json").write_text(json.dumps(spec, indent=1))

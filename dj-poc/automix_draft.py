@@ -837,6 +837,10 @@ def _clamp_speech_pads(slots, lines_by_source):
 
 
 # ------------------------------------------------------------------ the draft
+class HarmonyClash(ValueError):
+    """The vocal's lines clash with the chords under them in too many bars. The key matched; the chords did not."""
+
+
 def ambience_for(sec, verses, n_bars, texture=None):
     """Background texture under the quiet sections, only when a song asks for it.
 
@@ -854,9 +858,12 @@ def ambience_for(sec, verses, n_bars, texture=None):
 
 
 def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_track, separator=separate, kit=DEFAULT_KIT, log=print,
-          speech=None, exclude_speech=(), hooks=None, speech2=None, speech_pins=None, speech2_pins=None, separate_speech=(), vocal_pins=None, ambience=None):
+          speech=None, exclude_speech=(), hooks=None, speech2=None, speech_pins=None, speech2_pins=None, separate_speech=(), vocal_pins=None, ambience=None,
+          allow_clash=None):
     """Analyze three songs and return an automix spec (also written to <out_dir>/spec.json).
-    `ambience`: None (default) adds no background texture; "ocean" adds the ocean-drum bed and chimes."""
+    `ambience`: None (default) adds no background texture; "ocean" adds the ocean-drum bed and chimes.
+    Raises HarmonyClash when the sung lines clash with the chords under them (passage.overlap_harmony), after
+    writing the draft to spec.rejected.json; `allow_clash` (the reason the rub is wanted) drafts it anyway."""
     out_dir = Path(out_dir); work = out_dir / "draft"; work.mkdir(parents=True, exist_ok=True)
     given = {"speech": speech, "speech2": speech2}          # the files as passed in, before any voice separation
     log("analyzing drop song ..."); d = analyze(drop, work, tracker)
@@ -1066,6 +1073,19 @@ def draft(vocal, bed, drop, out_dir, vocal_stem=None, exclude=(), tracker=beat_t
         spec["events"] += [{"sample": "crash_soft", "bar": a + 8 * i, "gain": 0.16} for a, z in drops for i in range(1, (z - a) // 8)]
         spec["events"] += [{"sample": "crash", "bar": z, "gain": 0.20} for _, z in drops if z < n_bars]
         spec["ambience"] = ambience_for(sec, verses, n_bars, texture=ambience)
+    # --- harmony: the sung line against the chords actually under it, bar by bar (same key is not enough)
+    import passage
+    found = passage.overlap_harmony(spec)
+    spec["notes"]["harmony"] = {g: {"compatible": r["compatible"], "clashing_bars": r["clashing_bars"],
+                                    "judged_bars": r["judged_bars"]} for g, r in found.items()}
+    clashing = {g: r for g, r in found.items() if r["compatible"] is False}
+    if clashing:
+        if not allow_clash:
+            (out_dir / "spec.rejected.json").write_text(json.dumps(spec, indent=1))
+            raise HarmonyClash("; ".join(f"vocal over {g}: {' '.join(r['reasons'])}" for g, r in clashing.items())
+                               + f". The draft is kept as {out_dir / 'spec.rejected.json'}; choose other songs, or give "
+                               "--allow-clash \"<why this rub is wanted>\" to draft it anyway.")
+        spec["notes"]["harmony_override"] = allow_clash
     (out_dir / "spec.json").write_text(json.dumps(spec, indent=1))
     if any(lines_of.values()):                            # some voices have been transcribed: write the words down
         (out_dir / "lyric_sheet.md").write_text(automix_words.lyric_sheet(spec, lines_of), encoding="utf-8")
