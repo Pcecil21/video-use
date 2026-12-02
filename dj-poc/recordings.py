@@ -122,9 +122,10 @@ def _ensure_recording(c, sha, path, kind, basis, size):
     if row is None:
         c.execute("INSERT INTO recordings(id, kind, kind_basis, size, first_seen) VALUES (?,?,?,?,?)", (sha, kind, basis, size, _now()))
         row = (kind, None)
-    elif kind == "generated" and row[0] != "generated":
-        # Only the explicit generated-folder rule relabels. Seeing a library original inside the archive or at a
-        # spec's path does not make it derived or unclassified.
+    elif (kind == "generated" and row[0] != "generated") or (row[0] == "unclassified" and kind != "unclassified"):
+        # The explicit generated-folder rule relabels, and a scan with a class replaces 'unclassified' (a song a
+        # draft or spec saw before the library scan). Seeing a library original inside the archive or at a spec's
+        # path does not make it derived or unclassified.
         c.execute("UPDATE recordings SET kind=?, kind_basis=? WHERE id=?", (kind, basis, sha))
     if row[1] is None:
         p = probe(path)

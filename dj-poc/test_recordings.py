@@ -1,5 +1,6 @@
 """Acceptance tests for the recording registry: a recording is its content, wherever the file lives."""
 import json
+from contextlib import closing
 import os
 import shutil
 import sqlite3
@@ -231,6 +232,27 @@ class FreshHashTests(unittest.TestCase):
             self.assertEqual(rec.file_sha256(f), old)              # cached: what callers that tolerate it get
             self.assertNotEqual(rec.file_sha256(f, fresh=True), old)
             self.assertEqual(rec.file_sha256(f), rec.file_sha256(f, fresh=True))   # the cache is refreshed
+
+
+class ScanClassifiesUnclassified(unittest.TestCase):
+    """PR #1 review: a song a draft saw first was registered 'unclassified' and a later library scan never
+    promoted it, so its pairings were never remembered by the rejected-pairing gate."""
+
+    def test_a_library_scan_promotes_an_unclassified_recording_and_never_demotes_an_original(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = Path(d) / "library.sqlite3"
+            song = tone(Path(d) / "Music" / "New Song.wav", 440)
+            sha = rec.file_sha256(song)
+            rec.resolve(db, str(song))                                # first seen at a spec path: unclassified
+
+            def kind():
+                with closing(sqlite3.connect(db)) as c:
+                    return c.execute("SELECT kind FROM recordings WHERE id=?", (sha,)).fetchone()[0]
+            self.assertEqual(kind(), "unclassified")
+            rec.scan(db, song.parent)
+            self.assertEqual(kind(), "original")
+            rec.scan(db, song.parent, kind="derived")                 # an established class is not relabelled
+            self.assertEqual(kind(), "original")
 
 
 if __name__ == "__main__":

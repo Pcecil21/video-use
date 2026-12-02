@@ -105,7 +105,7 @@ def _sha(x):
 
 def register_render(db, audio, job=None, run_id=None, sources=(), parent=None, parent_run=None, quiet=False):
     """Register an audio file Pete can listen to. `sources` = [(role, path or recording id)]; paths are resolved by
-    content (a moved library still works). Only ORIGINAL recordings are kept as sources. The first registration's
+    content (a moved library still works); sources_of keeps the original recordings among them. The first registration's
     job and run id stand. `quiet` suppresses per-source messages (run specs list many stems that are not
     originals). Returns the artifact id."""
     audio = Path(audio)
@@ -126,10 +126,10 @@ def register_render(db, audio, job=None, run_id=None, sources=(), parent=None, p
             if not quiet:
                 print(f"source not linked ({role}): {e}")
             continue
+        # Every resolved source is kept. Which of them define the pairing is decided when it is read (sources_of),
+        # so a song first seen as 'unclassified' counts as soon as a library scan classifies it as an original.
         with closing(connect(db)) as c, c:
-            kind = c.execute("SELECT kind FROM recordings WHERE id=?", (rid,)).fetchone()
-            if kind and kind[0] == "original":
-                c.execute("INSERT OR IGNORE INTO render_sources VALUES (?,?,?)", (sha, rid, role))
+            c.execute("INSERT OR IGNORE INTO render_sources VALUES (?,?,?)", (sha, rid, role))
     return sha
 
 
@@ -208,9 +208,12 @@ def latest(db, artifact):
 
 
 def sources_of(db, artifact):
+    """The original library recordings a render is built from. Stems (derived), our own exports (generated) and
+    songs no scan has classified yet are left out: they do not define a musical pairing."""
     with closing(connect(db)) as c:
         return [{"recording": r, "role": role} for r, role in
-                c.execute("SELECT recording, role FROM render_sources WHERE artifact=? ORDER BY role", (_sha(artifact),))]
+                c.execute("SELECT s.recording, s.role FROM render_sources s JOIN recordings r ON r.id = s.recording "
+                          "WHERE s.artifact=? AND r.kind='original' ORDER BY s.role", (_sha(artifact),))]
 
 
 def pairing_key(db, artifact):
@@ -273,12 +276,18 @@ def blocked_runs(db, run_ids):
         rows = c.execute(f"SELECT artifact, run_id FROM renders WHERE run_id IN ({','.join('?' * len(run_ids))})",
                          list(run_ids)).fetchall() if run_ids else []
     for art, run in rows:
-        s = latest(db, art)
-        structural = [x for x in s["categories"] if x not in MIX_LEVEL]
-        if s["status"] == "rejected":
-            out[run] = f"rejected: {s.get('wording') or '(no wording)'}"
-        elif structural:
-            out[run] = f"needs a structural revision ({', '.join(structural)}): {s.get('wording') or ''}"
+        with closing(connect(db)) as c:
+            cur = c.execute("SELECT * FROM feedback WHERE artifact=? ORDER BY id", (art,))
+            hist = [_row(cur, r) for r in cur.fetchall()]
+        # Same rule as rejected_pairings: a comment with no verdict changes nothing. The newest decisive verdict
+        # decides a rejection; a structural complaint stands until a later approval.
+        verdict = next((h for h in reversed(hist) if h["status"] in DECISIVE), None)
+        complaint = next((h for h in reversed(hist) if h["categories"]), None)
+        structural = [x for x in complaint["categories"] if x not in MIX_LEVEL] if complaint else []
+        if verdict and verdict["status"] == "rejected":
+            out[run] = f"rejected: {verdict.get('wording') or '(no wording)'}"
+        elif structural and not (verdict and verdict["status"] == "approved" and verdict["id"] > complaint["id"]):
+            out[run] = f"needs a structural revision ({', '.join(structural)}): {complaint.get('wording') or ''}"
     return out
 
 

@@ -149,5 +149,24 @@ class ListeningScoreTests(unittest.TestCase):
         self.assertEqual(sorted(ar.rated_pairs(self.log)), sorted([(b, a), (c, a)]))   # (preferred, rejected)
 
 
+class ListenKeepsTheRenderId(unittest.TestCase):
+    """PR #1 review: `automix.py listen` logged scores under the settings id, so the rated render never got them."""
+
+    def test_listen_scores_land_on_the_render_that_was_scored(self):
+        import automix
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "ratings.jsonl"
+            spec = {"bpm": 120, "mix": {"hall_db": -11.0}, "tunables": {"mix.hall_db": [-17.0, -5.0]}, "sources": {}}
+            ar.record_run(log, spec, True, run_id="abcdef123456")
+            real, automix._listen = automix._listen, (lambda run_dir: {"CE": 6.5})
+            try:
+                automix.main(["listen", d, "abcdef123456"])
+            finally:
+                automix._listen = real
+            h = ar.history(log)
+            self.assertEqual(h["abcdef123456"]["listen"], {"CE": 6.5})
+            self.assertEqual(list(h), ["abcdef123456"])
+
+
 if __name__ == "__main__":
     unittest.main()

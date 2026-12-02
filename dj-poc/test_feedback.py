@@ -203,5 +203,32 @@ class RunRegistration(Base):
         self.assertEqual({r["recording"] for r in roles}, {rec.file_sha256(self.vocal), rec.file_sha256(self.bed)})
 
 
+class ReviewFollowUps(Base):
+    """PR #1 review findings on the feedback gates."""
+
+    def test_a_rejection_involving_a_song_scanned_later_is_remembered(self):
+        new = tone(self.tmp / "Incoming" / "New Song.wav", 880)
+        rec.resolve(self.db, str(new))                                 # seen by a draft, not yet scanned
+        a = self.render("v1.wav", 500, [("vocal", new), ("bed", self.bed)])
+        fb.add(self.db, a, who="Pete", wording="no", wording_kind="verbatim", status="rejected", source="t")
+        rec.scan(self.db, new.parent)                                  # the library scan classifies it afterwards
+        self.assertEqual(len(fb.rejected_pairings(self.db, [rec.file_sha256(new), rec.file_sha256(self.bed)])), 1)
+
+    def test_a_later_comment_without_a_verdict_does_not_unblock_a_run(self):
+        a = self.render("runs/r1/mix.wav", 500, [("vocal", self.vocal)], run_id="r1")
+        fb.add(self.db, a, who="Pete", wording="two songs", wording_kind="verbatim", status="rejected", source="t1")
+        fb.add(self.db, a, who="Pete", wording="hmm", wording_kind="verbatim", status="no_verdict", source="t2")
+        self.assertIn("r1", fb.blocked_runs(self.db, ["r1"]))
+
+    def test_a_structural_complaint_stays_until_a_later_verdict_clears_it(self):
+        a = self.render("runs/r2/mix.wav", 500, [("vocal", self.vocal)], run_id="r2")
+        fb.add(self.db, a, who="Pete", wording="drop weak", wording_kind="verbatim", status="partially_improved",
+               source="t1", categories=["drop_impact"], categories_by="agent")
+        fb.add(self.db, a, who="Pete", wording="nice", wording_kind="verbatim", status="no_verdict", source="t2")
+        self.assertIn("r2", fb.blocked_runs(self.db, ["r2"]))
+        fb.add(self.db, a, who="Pete", wording="that's it", wording_kind="verbatim", status="approved", source="t3")
+        self.assertNotIn("r2", fb.blocked_runs(self.db, ["r2"]))
+
+
 if __name__ == "__main__":
     unittest.main()

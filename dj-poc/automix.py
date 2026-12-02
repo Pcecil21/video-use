@@ -671,7 +671,7 @@ def main(argv):
         out_dir, run_id = Path(argv[1]), argv[2]
         log = out_dir / "ratings.jsonl"; h = ratings.history(log)[run_id]
         heard = _listen(out_dir / "runs" / run_id)
-        ratings.record_run(log, h["spec"], h["passed"], change=h["change"], listen=heard)
+        ratings.record_run(log, h["spec"], h["passed"], change=h["change"], listen=heard, run_id=run_id)
         print(run_id, "listening scorer (advisory, 1-10):", heard)
         return 0
     if cmd == "calibrate":                           # how often does the scorer prefer what Pete preferred?
