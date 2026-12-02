@@ -1,0 +1,4 @@
+# Minimal dependencies needed to run the test suite in tests/ (used by CI).
+pytest
+numpy
+Pillow
