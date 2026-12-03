@@ -202,6 +202,16 @@ class RateReachesTheCatalog(Base):
         self.assertIn("catalog: 1 new feedback row", out.stdout)
         self.assertEqual(fb.latest(self.db, art)["rating"], 2)
 
+    def test_a_score_after_an_approval_keeps_the_approved_baseline(self):
+        # PR #5 review: baseline() read only the newest row, so a no_verdict score revoked an approval.
+        log, art = self.job()
+        fb.register_run(self.db, log.parent / "runs" / "r1", spec={"sources": {}})
+        fb.add(self.db, art, who="Pete", wording="sounds good", wording_kind="verbatim", status="approved", source="t")
+        ratings.rate(log, "r1", 5, "great", db=self.db)
+        base = fb.baseline(self.db)
+        self.assertIsNotNone(base)
+        self.assertEqual(base["artifact"], art)
+
     def test_a_missing_run_folder_is_reported_not_silent(self):
         log, _ = self.job()
         shutil.rmtree(log.parent / "runs")
