@@ -292,13 +292,19 @@ def blocked_runs(db, run_ids):
 
 
 def baseline(db, job=None):
-    """The newest render whose own latest feedback is an approval. Descendants never inherit it."""
+    """The newest render whose own latest *decisive* verdict (approved / rejected / partially improved) is an
+    approval. A later score or comment with no verdict (status no_verdict, e.g. from `automix.py rate`) does
+    not revoke it; only a later rejection or partial verdict does. Descendants never inherit it."""
     with closing(connect(db)) as c:
         arts = [a for (a,) in c.execute("SELECT artifact FROM renders" + (" WHERE job=?" if job else ""), (job,) if job else ())]
     best = None
     for a in arts:
-        s = latest(db, a)
-        if s["status"] == "approved" and (best is None or s["id"] > best["id"]):
+        with closing(connect(db)) as c:
+            cur = c.execute(f"SELECT * FROM feedback WHERE artifact=? AND status IN ({','.join('?' * len(DECISIVE))}) "
+                            "ORDER BY id DESC LIMIT 1", (a, *DECISIVE))
+            r = cur.fetchone()
+            s = _row(cur, r) if r else None
+        if s and s["status"] == "approved" and (best is None or s["id"] > best["id"]):
             best = s
     return best
 

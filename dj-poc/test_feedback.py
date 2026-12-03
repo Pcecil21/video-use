@@ -155,6 +155,71 @@ class RatingsAreNeverInvented(Base):
         self.assertEqual(row["rating_excluded"], "placeholder note")
 
 
+class RateReachesTheCatalog(Base):
+    """Regression (2026-12-02): `automix.py rate` wrote only ratings.jsonl, so Pete's Draft-Trio-01 score never
+    reached the catalog feedback table that pairing_gate / blocked_runs / calibration read."""
+
+    def job(self):
+        job = self.tmp / "Archive" / "Draft-01"
+        log = job / "ratings.jsonl"
+        ratings.record_run(log, {"bpm": 120, "sources": {"vox": {"file": str(self.vocal)}}}, True, run_id="r1")
+        mix = tone(job / "runs" / "r1" / "mix.wav", 510)
+        return log, rec.file_sha256(mix)
+
+    def test_rate_with_a_catalog_writes_one_feedback_row(self):
+        log, art = self.job()
+        ratings.rate(log, "r1", 3, "vocal lands late", db=self.db)
+        row = fb.latest(self.db, art)
+        self.assertEqual(row["rating"], 3)
+        self.assertEqual(row["wording"], "vocal lands late")
+        self.assertEqual(row["status"], "no_verdict")            # a score alone is not approved/rejected
+
+    def test_rating_again_does_not_duplicate_earlier_rows(self):
+        log, art = self.job()
+        ratings.rate(log, "r1", 3, "first", db=self.db)
+        ratings.rate(log, "r1", 4, "second", db=self.db)
+        import sqlite3
+        with sqlite3.connect(self.db) as c:
+            n = c.execute("SELECT COUNT(*) FROM feedback WHERE artifact=?", (art,)).fetchone()[0]
+        self.assertEqual(n, 2)
+        self.assertEqual(fb.latest(self.db, art)["rating"], 4)
+
+    def test_rate_without_a_catalog_only_writes_the_log(self):
+        log, art = self.job()
+        ratings.rate(log, "r1", 3, "log only")
+        self.assertEqual(ratings.history(log)["r1"]["score"], 3)
+        self.assertEqual(fb.latest(self.db, art)["status"], "unreviewed")
+
+    def test_the_rate_command_writes_to_the_catalog(self):
+        import os
+        import subprocess
+        import sys
+        log, art = self.job()
+        env = dict(os.environ, DJ_LIBRARY_DB=str(self.db))     # never the real catalog
+        out = subprocess.run([sys.executable, str(Path(__file__).with_name("automix.py")), "rate", str(log.parent),
+                              "r1", "2", "chords clash"], env=env, capture_output=True, text=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("catalog: 1 new feedback row", out.stdout)
+        self.assertEqual(fb.latest(self.db, art)["rating"], 2)
+
+    def test_a_score_after_an_approval_keeps_the_approved_baseline(self):
+        # PR #5 review: baseline() read only the newest row, so a no_verdict score revoked an approval.
+        log, art = self.job()
+        fb.register_run(self.db, log.parent / "runs" / "r1", spec={"sources": {}})
+        fb.add(self.db, art, who="Pete", wording="sounds good", wording_kind="verbatim", status="approved", source="t")
+        ratings.rate(log, "r1", 5, "great", db=self.db)
+        base = fb.baseline(self.db)
+        self.assertIsNotNone(base)
+        self.assertEqual(base["artifact"], art)
+
+    def test_a_missing_run_folder_is_reported_not_silent(self):
+        log, _ = self.job()
+        shutil.rmtree(log.parent / "runs")
+        with self.assertRaises(FileNotFoundError):
+            ratings.rate(log, "r1", 3, "no audio", db=self.db)
+        self.assertEqual(ratings.history(log)["r1"]["score"], 3)  # the log line is still kept
+
+
 class ApprovalStaysWithTheArtifact(Base):
     def test_approval_of_a_parent_is_not_inherited_by_its_revision(self):
         parent = self.render("v1.wav", 500, [("vocal", self.vocal), ("bed", self.bed)])

@@ -703,8 +703,10 @@ def main(argv):
         card = scorecard.score_run(argv[1]); print(scorecard.format_card(card))
         return 0 if card["passed"] else 1
     if cmd == "rate":
-        ratings.rate(Path(argv[1]) / "ratings.jsonl", argv[2], int(argv[3]), argv[4] if len(argv) > 4 else "")
-        print("rated", argv[2], argv[3])
+        # Also copied into the catalog feedback table so the draft gate and blocked_runs see it.
+        n = ratings.rate(Path(argv[1]) / "ratings.jsonl", argv[2], int(argv[3]), argv[4] if len(argv) > 4 else "",
+                         db=recordings.default_db())
+        print("rated", argv[2], argv[3], f"(catalog: {n} new feedback row{'s' if n != 1 else ''})")
         return 0
     if cmd == "history":
         for k, v in sorted(ratings.history(Path(argv[1]) / "ratings.jsonl").items(), key=lambda kv: kv[1]["order"]):
