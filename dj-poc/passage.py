@@ -23,6 +23,8 @@ Usage (DJ env python):
   python passage.py check <spec.json> [...]       # every placed line and every beat-locked span of a spec
   python passage.py lead <run folder> [...]       # rendered lanes: is the music covering or rivalling the voice?
   python passage.py harmony <A> <A start s> <A bar s> <B> <B start s> <B bar s> <bars> [--shift st]
+  python passage.py find-bed <spec.json> [--source bed] [--max-shift 2] [--top 10] [--no-grid]
+                             [--write <new spec.json> [--pick N]]   # where in the bed recording the voice fits
 """
 import json
 import math
@@ -283,14 +285,44 @@ def overlap_harmony(spec):
     compared with the summed chroma of the harmonic sources playing that bar (anything but drums), each moved by
     its planned `pitch_st`. Bars are grouped by what is under the voice: "bed" (verses) or "drop" (hooks over the
     drop song). Returns {group: harmony() result + "mix_bars"}; a group with too few bars is reported unknown."""
+    chroma_at = _audio_cache()
+    groups = {}
+    for b in _sung_bars(spec, chroma_at):
+        music, label = np.zeros(12), None
+        for k, t, dur, st in b["parts"]:
+            music += np.roll(chroma_at(spec["sources"][k]["file"], t, dur), st)
+            label = "drop" if k.startswith("drop") else (label or "bed")
+        if label:
+            g = groups.setdefault(label, {"voice": [], "music": [], "mix_bars": []})
+            g["voice"].append(b["voice"])
+            g["music"].append(music)
+            g["mix_bars"].append(b["mix_bar"])
+    return _group_results(groups)
+
+
+def _group_results(groups):
+    out = {}
+    for label, g in groups.items():
+        res = harmony(g["voice"], g["music"])
+        for row in res["bars"]:
+            row["mix_bar"] = g["mix_bars"][row["bar"]]
+        res["clashing_bars"] = [g["mix_bars"][k] for k in res["clashing_bars"]]
+        res["reasons"] = [x.replace("bars clash (bars", "mix bars clash (bars") for x in res["reasons"]]
+        out[label] = res
+    return out
+
+
+def _sung_bars(spec, chroma_at):
+    """Every mix bar a (non-distant) vocal line sings at least a beat of: the voice's chroma over the sung span and
+    the harmonic parts sounding under it, as (source key, source time s, duration s, planned shift st). Shared by
+    overlap_harmony (the planned spec) and find_bed (the same voice against other stretches of a bed)."""
     bpb = spec.get("beats_per_bar", 4)
     mix_bar = 60.0 / spec["bpm"] * bpb
     src = spec["sources"]
     vox = src[spec["vocal"]["source"]]
     r = vox["beat_s"] / (60.0 / spec["bpm"]) if "beat_s" in vox else 1.0     # vocal seconds per mix second
-    chroma_at = _audio_cache()
     harmonic = [e for e in spec.get("beds", []) if any("drums" not in k for k in e["sources"])]
-    groups = {}
+    out = []
     for slot in spec["vocal"]["slots"]:
         if slot.get("distant"):                                # a far-off tease is not heard as a lead over the chords
             continue
@@ -304,7 +336,7 @@ def overlap_harmony(spec):
                 continue
             frac0, frac = (w0 - m * mix_bar) / mix_bar, (w1 - w0) / mix_bar
             voice = chroma_at(vox["file"], slot["start"] + (w0 - t_mix0) * r, (w1 - w0) * r)
-            music, label = np.zeros(12), None
+            parts = []
             for e in harmonic:
                 if not e["at_bar"] <= m < e["at_bar"] + e["bars"]:
                     continue
@@ -314,22 +346,155 @@ def overlap_harmony(spec):
                         continue
                     src_bar = s["beat_s"] * bpb
                     t = s["offset_s"] + s["beat_s"] * (s.get("downbeat_index", 0) + bpb * (e["from_bar"] + m - e["at_bar"]))
-                    music += np.roll(chroma_at(s["file"], t + frac0 * src_bar, frac * src_bar), int(round(s.get("pitch_st", 0.0))))
-                    label = "drop" if k.startswith("drop") else (label or "bed")
-            if label:
-                g = groups.setdefault(label, {"voice": [], "music": [], "mix_bars": []})
-                g["voice"].append(voice)
-                g["music"].append(music)
-                g["mix_bars"].append(m)
-    out = {}
-    for label, g in groups.items():
-        res = harmony(g["voice"], g["music"])
-        for row in res["bars"]:
-            row["mix_bar"] = g["mix_bars"][row["bar"]]
-        res["clashing_bars"] = [g["mix_bars"][k] for k in res["clashing_bars"]]
-        res["reasons"] = [x.replace("bars clash (bars", "mix bars clash (bars") for x in res["reasons"]]
-        out[label] = res
+                    parts.append((k, t + frac0 * src_bar, frac * src_bar, int(round(s.get("pitch_st", 0.0)))))
+            out.append({"mix_bar": m, "voice": voice, "parts": parts})
     return out
+    return out
+
+
+# ---------------------------------------------------------------- Phase 4: where in the bed does the voice fit?
+# Draft-Trio-01 showed two harmony measures disagreeing. The bar-by-bar clash count (vocal against the chords
+# under it) passed the Rio Grande bed at +4 st, while the render scorecard's key share (energy on the spec's
+# scale) failed the verses at 0.46/0.51. A candidate here must pass both: the scorecard gates renders on key
+# share, and the clash count is what heard "chords fight the vocal" (3/5) when the key share alone said 0.79.
+KEY_SHARE_MIN = 0.55          # automix_scorecard GATES["key_share_min"]: the floor a verse's harmony must reach
+GRID_DRIFT_MS = 40.0          # automix_scorecard's "source grid drift" limit
+FIND_MAX_SHIFT = 2            # semitones. Pete heard -5 st as "processed"; the point of searching is a small shift
+
+
+def _file_chroma(path, sr=22050, hop=512):
+    """Raw (unnormalized) CQT chroma and frame power of a whole recording, decoded once. Tuning is estimated over
+    the whole file, as the scorecard does for a section."""
+    import librosa
+    y = librosa.load(path, sr=sr, mono=True)[0]
+    raw = librosa.feature.chroma_cqt(y=y, sr=sr, hop_length=hop, tuning=librosa.estimate_tuning(y=y, sr=sr), norm=None)
+    power = librosa.feature.rms(y=y, hop_length=hop)[0] ** 2
+    return raw, power[:raw.shape[1]], hop / sr, len(y) / sr
+
+
+def find_bed(spec, source="bed", max_shift=FIND_MAX_SHIFT, top=10, grid=True):
+    """Rank every whole-bar stretch of `source`'s recording by how well it fits the spec's placed vocal.
+
+    The bed's placements keep their shape (every entry of `source` moves by the same number of source bars, so
+    a verse that continues where the intro left off still does); only where they start in the recording and the
+    pitch shift (within +-max_shift st) change. Each candidate gets the same bar-by-bar clash count as
+    `overlap_harmony` and the bed's key share on the spec's `scale_pcs`. It passes when both pass. Ranked:
+    passing first, then the smallest shift, then the fewest clashing bars. With `grid`, the top candidates also
+    get the scorecard's constant-grid check on their stretch of the recording; a stretch the spec's grid does not
+    hold is demoted (it would drift against the mix).
+
+    Returns {"current": the spec as planned, "candidates": [...], "reasons": [...]}. Listening still decides."""
+    bpb = spec.get("beats_per_bar", 4)
+    s = spec["sources"][source]
+    entries = [e for e in spec.get("beds", []) if source in e.get("sources", [])]
+    if not entries:
+        raise ValueError(f"no bed entry plays {source!r}")
+    if any(e["sources"] != [source] for e in entries):
+        raise ValueError(f"{source!r} shares a bed entry with other sources; moving it would move them too")
+    path = s["file"]
+    if not Path(path).is_file():                                  # an old spec path: follow it by content
+        import recordings
+        path = recordings.resolve(recordings.default_db(), str(path))["path"]
+    raw, power, fs, dur = _file_chroma(path)
+    norm = raw / np.maximum(raw.max(axis=0, keepdims=True), 1e-12)   # per-frame max, as chroma_cqt's default norm
+    cum = np.concatenate([np.zeros((12, 1)), np.cumsum(raw ** 2, axis=1)], axis=1)
+    def t_bar(b):                                                 # source time of the source's bar b, on the spec grid
+        return s["offset_s"] + s["beat_s"] * (s.get("downbeat_index", 0) + bpb * b)
+
+    def frame(t):
+        return int(np.clip(round(t / fs), 0, raw.shape[1]))
+
+    def window(t, d):
+        i0 = frame(t)
+        i1 = max(i0 + 1, frame(t + d))
+        if i0 >= raw.shape[1] or float(power[i0:i1].mean()) < 1e-9:
+            return np.zeros(12)                                   # as chroma_at: silence has no harmony
+        return norm[:, i0:i1].mean(axis=1)
+
+    # The voice and everything else under it stay as planned; only this source's windows move.
+    chroma_at = _audio_cache()
+    bars = []
+    for b in _sung_bars(spec, chroma_at):
+        mine = [(t, d) for k, t, d, _ in b["parts"] if k == source]
+        if mine:
+            rest = sum((np.roll(chroma_at(spec["sources"][k]["file"], t, d), st) for k, t, d, st in b["parts"] if k != source),
+                       np.zeros(12))
+            bars.append((b["mix_bar"], b["voice"], rest, mine))
+    if not bars:
+        raise ValueError(f"the vocal never sings over {source!r}")
+    lo = min(e["from_bar"] for e in entries)
+    hi = max(e["from_bar"] + e["bars"] for e in entries)
+    src_bar = s["beat_s"] * bpb
+    d_min = math.ceil(-(t_bar(lo)) / src_bar - 1e-9)
+    d_max = math.floor((dur - t_bar(hi)) / src_bar + 1e-9)
+    scale = spec.get("scale_pcs")
+
+    def key_share(delta, st):
+        if not scale:
+            return None
+        c = np.zeros(12)
+        for e in entries:
+            c += cum[:, frame(t_bar(e["from_bar"] + delta + e["bars"]))] - cum[:, frame(t_bar(e["from_bar"] + delta))]
+        c = np.roll(c, st)
+        return round(float(c[list(scale)].sum() / c.sum()), 3) if c.sum() > 0 else None
+
+    def judge(delta, st):
+        dt = delta * src_bar
+        h = harmony([v for _, v, _, _ in bars],
+                    [rest + np.roll(sum((window(t + dt, d) for t, d in mine), np.zeros(12)), st) for _, _, rest, mine in bars])
+        ks = key_share(delta, st)
+        return {"delta_bars": delta, "shift_st": st, "starts_s": round(t_bar(lo + delta), 2),
+                "ends_s": round(t_bar(hi + delta), 2), "judged_bars": h["judged_bars"],
+                "clashing_bars": [bars[k][0] for k in h["clashing_bars"]], "share": h.get("share"),
+                "compatible": h["compatible"], "key_share": ks,
+                "passes": bool(h["compatible"]) and (ks is None or ks >= KEY_SHARE_MIN)}
+
+    current = judge(0, int(round(s.get("pitch_st", 0.0))))
+    cands = [judge(dl, st) for dl in range(d_min, d_max + 1) for st in range(-max_shift, max_shift + 1)]
+    def rank(c):
+        return (not c["passes"], abs(c["shift_st"]), c["share"] if c["share"] is not None else 1.0,
+                -(c["key_share"] or 0.0), abs(c["delta_bars"]))
+
+    cands.sort(key=rank)
+    reasons = []
+    if grid:
+        import automix_scorecard as sc
+        import librosa
+        checked = cands[:top * 3]
+        for c in checked:
+            a = max(0.0, c["starts_s"] - 1.0)
+            x = librosa.load(path, sr=22050, mono=True, offset=a, duration=c["ends_s"] + 1.0 - a)[0]
+            win = sc.grid_drift(x, 22050, s["beat_s"], s["offset_s"] - a, 0.0, len(x) / 22050)
+            clear = [w for w in win if w["on_beat"] > 1.15 * w["off_beat"]]      # as automix's preflight
+            c["grid_drift_ms"] = max((abs(w["best_shift_ms"]) for w in clear), default=None)
+            c["grid_ok"] = c["grid_drift_ms"] is None or c["grid_drift_ms"] <= GRID_DRIFT_MS
+        cands = sorted(checked, key=lambda c: (not c["grid_ok"],) + rank(c)) + cands[top * 3:]
+    if not any(c["passes"] for c in cands):
+        reasons.append(f"no stretch of {Path(path).name} fits the vocal within {max_shift} st: bar clashes or key share "
+                       f"below {KEY_SHARE_MIN} everywhere; try another bed recording")
+    return {"source": source, "file": path, "max_shift": max_shift, "current": current,
+            "candidates": cands[:top], "reasons": reasons}
+
+
+def apply_bed(spec, cand, source="bed", margin_s=2.0):
+    """A copy of `spec` with `source` moved to a find_bed candidate: every bed entry's `from_bar` and every level
+    group's `ref_bars` (both counted in the source's own bars) move by the candidate's bars, the pitch shift is
+    the candidate's, and the excerpt the renderer decodes (and the grid check range) covers the new stretch.
+    The spec passed in is not changed."""
+    new = json.loads(json.dumps(spec))
+    dl = cand["delta_bars"]
+    for e in new.get("beds", []):
+        if source in e.get("sources", []):
+            e["from_bar"] += dl
+    for lv in new.get("levels", []):
+        if lv["sources"] == [source]:
+            lv["ref_bars"] = [b + dl for b in lv["ref_bars"]]
+    s = new["sources"][source]
+    s["pitch_st"] = float(cand["shift_st"])
+    ex = [round(max(0.0, cand["starts_s"] - margin_s), 2), round(cand["ends_s"] + margin_s, 2)]
+    s["excerpt"] = ex
+    s["check_grid"] = list(ex)
+    return new
 
 
 # ---------------------------------------------------------------- pickups per slot
@@ -645,6 +810,34 @@ def main(argv):
             print(f"{d}: {'clear' if r['clear'] else 'PROBLEM'} ({r['sung_bars']} sung bars)", *r["reasons"], sep="\n  ")
             worst = max(worst, 0 if r["clear"] else 1)
         return worst
+    if len(argv) >= 2 and argv[0] == "find-bed":
+        def opt(name, cast, default):
+            return cast(argv[argv.index(name) + 1]) if name in argv else default
+
+        spec = json.loads(Path(argv[1]).read_text(encoding="utf-8"))
+        source = opt("--source", str, "bed")
+        r = find_bed(spec, source=source, max_shift=opt("--max-shift", int, FIND_MAX_SHIFT), top=opt("--top", int, 10),
+                     grid="--no-grid" not in argv)
+
+        def line(i, c):
+            clash = f"{len(c['clashing_bars'])}/{c['judged_bars']} bars clash"
+            grid = f", grid {c['grid_drift_ms']} ms" if c.get("grid_drift_ms") is not None else ""
+            return (f"{i:>4} {'PASS' if c['passes'] else 'fail'}  {c['delta_bars']:+4d} bars ({c['starts_s']:.1f}-{c['ends_s']:.1f} s)"
+                    f"  {c['shift_st']:+d} st  {clash}, key share {c['key_share']}{grid}")
+        print(f"{source}: {r['file']}")
+        print(line("now", r["current"]))
+        for i, c in enumerate(r["candidates"], 1):
+            print(line(i, c))
+        for x in r["reasons"]:
+            print(x)
+        if "--write" in argv:                  # write the chosen candidate as a new spec; never over an existing file
+            out = Path(argv[argv.index("--write") + 1])
+            if out.exists():
+                raise FileExistsError(f"{out} exists; a spec is never overwritten")
+            pick = r["candidates"][opt("--pick", int, 1) - 1]
+            out.write_text(json.dumps(apply_bed(spec, pick, source=source), indent=2), encoding="utf-8")
+            print(f"wrote {out} with candidate {opt('--pick', int, 1)}")
+        return 0 if any(c["passes"] for c in r["candidates"]) else 1
     if len(argv) >= 2 and argv[0] == "check":
         worst = 0
         for f in argv[1:]:
