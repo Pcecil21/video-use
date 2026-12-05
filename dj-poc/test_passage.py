@@ -249,6 +249,86 @@ class OverlapHarmony(unittest.TestCase):
         self.assertNotIn("drop", r)
 
 
+class FindBed(unittest.TestCase):
+    """Phase 4: the same placed voice against every whole-bar stretch of the bed recording, at small shifts.
+
+    Why: Draft-Trio-01's Rio Grande bed clashed with the vocal where the draft had put it. Fixing it by pitch
+    instead (-5 st) cleared the clash and Pete heard it as "processed"; +4 st failed the key check. The search
+    looks for a stretch of the same song that already fits, so the bed needs little or no shift."""
+
+    BAR = 2.0                                                    # 120 BPM, 4/4
+
+    def make(self, bed_bars, scale=(0, 2, 4, 5, 7, 9, 11), pitch_st=0.0):
+        import soundfile as sf
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        d = Path(self.tmp.name)
+        sf.write(d / "vocal.wav", tones([[0, 4, 7]] * 8, self.BAR), SR)           # sings C-E-G for 8 bars
+        sf.write(d / "bed.wav", tones(bed_bars, self.BAR), SR)
+        return {"bpm": 120.0, "beats_per_bar": 4, "scale_pcs": list(scale),
+                "sources": {"vox": {"file": str(d / "vocal.wav")},
+                            "bed": {"file": str(d / "bed.wav"), "beat_s": 0.5, "offset_s": 0.0, "downbeat_index": 0,
+                                    "pitch_st": pitch_st, "excerpt": [0.0, 16.0], "check_grid": [0.0, 16.0]}},
+                "levels": [{"sources": ["bed"], "ref_bars": [2, 6], "rms_db": -22.0}],
+                "beds": [{"sources": ["bed"], "lane": "music", "at_bar": 0, "from_bar": 0, "bars": 8}],
+                "vocal": {"source": "vox", "slots": [{"at_bar": 0, "start": 0.0, "end": 8 * self.BAR, "offset_beats": 0.0}]}}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_finds_the_stretch_that_fits_without_a_shift(self):
+        # Bars 0-7 move C major / F# major (clash every other bar); bars 8-15 hold C major under the C-E-G voice.
+        r = ps.find_bed(self.make([[0, 4, 7], [6, 10, 1]] * 4 + [[0, 4, 7]] * 8), grid=False)
+        best = r["candidates"][0]
+        self.assertEqual((best["delta_bars"], best["shift_st"]), (8, 0), best)
+        self.assertTrue(best["passes"], best)
+        self.assertFalse(r["current"]["passes"], r["current"])           # where the draft put it does not fit
+
+    def test_prefers_no_shift_to_a_shift_when_both_fit(self):
+        # Bars 0-7 in D major fit only at -2 st; bars 8-15 in C major fit as they are.
+        r = ps.find_bed(self.make([[2, 6, 9]] * 8 + [[0, 4, 7]] * 8), grid=False)
+        best = r["candidates"][0]
+        self.assertEqual((best["delta_bars"], best["shift_st"]), (8, 0), best)
+        self.assertTrue(any(c["delta_bars"] == 0 and c["shift_st"] == -2 and c["passes"] for c in r["candidates"]))
+
+    def test_never_shifts_more_than_allowed(self):
+        # Only E major is on offer: it needs -4 st, beyond the 2 st limit, so nothing passes and it says so.
+        r = ps.find_bed(self.make([[4, 8, 11]] * 16), max_shift=2, top=50, grid=False)
+        self.assertTrue(all(abs(c["shift_st"]) <= 2 for c in r["candidates"]))
+        self.assertFalse(any(c["passes"] for c in r["candidates"]), r["candidates"][:3])
+        self.assertTrue(r["reasons"])
+
+    def test_candidates_stay_inside_the_recording(self):
+        r = ps.find_bed(self.make([[0, 4, 7]] * 16), top=50, grid=False)
+        self.assertEqual(sorted({c["delta_bars"] for c in r["candidates"]}), list(range(0, 9)))
+
+    def test_key_share_follows_the_specs_scale(self):
+        # A G major voice over a G major bed: the bar-by-bar fit is perfect, but the spec's key is F# major, which
+        # holds only B of the G-B-D triad. The key share must fail it.
+        spec = self.make([[7, 11, 2]] * 16, scale=(6, 8, 10, 11, 1, 3, 5))
+        import soundfile as sf
+        sf.write(spec["sources"]["vox"]["file"], tones([[7, 11, 2]] * 8, self.BAR), SR)
+        r = ps.find_bed(spec, grid=False)
+        self.assertTrue(r["current"]["compatible"], r["current"])
+        self.assertLess(r["current"]["key_share"], ps.KEY_SHARE_MIN)
+        self.assertFalse(r["current"]["passes"])
+
+    def test_apply_moves_every_bar_reference_and_leaves_the_spec_untouched(self):
+        spec = self.make([[0, 4, 7], [6, 10, 1]] * 4 + [[0, 4, 7]] * 8)
+        before = json.dumps(spec, sort_keys=True)
+        r = ps.find_bed(spec, grid=False)
+        new = ps.apply_bed(spec, r["candidates"][0])
+        self.assertEqual(json.dumps(spec, sort_keys=True), before)
+        self.assertEqual(new["beds"][0]["from_bar"], 8)
+        self.assertEqual(new["levels"][0]["ref_bars"], [10, 14])
+        self.assertEqual(new["sources"]["bed"]["pitch_st"], 0.0)
+        ex = new["sources"]["bed"]["excerpt"]
+        self.assertLessEqual(ex[0], 16.0)                         # bar 8 starts at 16 s and must be inside
+        self.assertGreaterEqual(ex[1], 32.0 - 1e-6)
+        self.assertEqual(new["sources"]["bed"]["check_grid"], ex)
+        self.assertTrue(ps.overlap_harmony(new)["bed"]["compatible"])
+
+
 class SlotPickups(unittest.TestCase):
     """A beat-locked sung line that starts before its downbeat must have that downbeat land on a mix bar line."""
 
