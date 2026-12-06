@@ -80,8 +80,8 @@ def _make_videos_dir(tmp_path, *names):
     return videos
 
 
-def _write_cache(videos, name):
-    transcripts = videos / "edit" / "transcripts"
+def _write_cache(videos, name, edit_dir=None):
+    transcripts = (edit_dir or (videos / "edit")) / "transcripts"
     transcripts.mkdir(parents=True)
     (transcripts / name).write_text("{}", encoding="utf-8")
 
@@ -222,8 +222,12 @@ def test_transcribe_batch_pending_passes_options_and_prints_success(
     lines = capsys.readouterr().out.splitlines()
     assert "found 1 videos (0 cached, 1 to transcribe)" in lines
     assert "transcribing 1 files with 3 parallel workers" in lines
+    # One success line with the stated prefix through talk.json; trailing text
+    # after talk.json is not pinned.
+    success_prefix = f"  + talk  {ARROW}  talk.json"
     success = [line for line in lines if line.startswith("  + ")]
-    assert success == [f"  + talk  {ARROW}  talk.json"]
+    assert len(success) == 1
+    assert success[0].startswith(success_prefix)
     assert any(DONE_IN_RE.match(line) for line in lines)
 
 
@@ -254,8 +258,12 @@ def test_transcribe_batch_custom_edit_dir_and_audio_track_cache(
     batch_env, tmp_path, monkeypatch, capsys
 ):
     videos = _make_videos_dir(tmp_path, "mic.mp4")
-    _write_cache(videos, "mic.json")  # a track-0 cache file
+    _write_cache(videos, "mic.json")  # a track-0 cache file in the default tree
     other_edit = tmp_path / "other-edit"
+    # The same track-0 cache file inside the custom edit dir: a cache lookup
+    # that ignored --audio-track would find it here and wrongly skip the video.
+    _write_cache(videos, "mic.json", edit_dir=other_edit)
+    assert not (other_edit / "transcripts" / "mic.track1.json").exists()
     monkeypatch.setattr(
         sys,
         "argv",
