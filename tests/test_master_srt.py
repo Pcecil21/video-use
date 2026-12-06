@@ -4,12 +4,16 @@ Covers _srt_timestamp, _words_in_range and build_master_srt. Every EDL and
 transcript here is invented inline and written under tmp_path. No ffmpeg, no
 network, no real media.
 
-The SRT file is read back in text mode, so the comparison is the same on hosts
-where Path.write_text translates newlines.
+The SRT file is compared as raw bytes. build_master_srt writes it with
+Path.write_text in text mode, so each "\n" in the pinned lines reaches disk as
+os.linesep: LF bytes on POSIX hosts and CRLF bytes on Windows. _srt_bytes
+applies exactly that translation and nothing else, so the wrong line ending for
+the host, a missing trailing newline or any other stray byte fails the test.
 """
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -41,6 +45,11 @@ def _write_transcript(edit_dir, name, words):
     transcripts_dir = edit_dir / "transcripts"
     transcripts_dir.mkdir(parents=True, exist_ok=True)
     (transcripts_dir / f"{name}.json").write_text(json.dumps({"words": words}))
+
+
+def _srt_bytes(text):
+    """Exact bytes a text-mode write of `text` leaves on disk on this host."""
+    return text.replace("\n", os.linesep).encode("ascii")
 
 
 def _texts(words):
@@ -146,10 +155,10 @@ def test_master_srt_builds_cues_and_skips_missing_transcript(tmp_path, capsys):
             "",
         ]
     )
-    content = out_path.read_text()
-    assert content == expected
-    assert content.endswith("FRIEND\n")
-    assert "LATER" not in content
+    content = out_path.read_bytes()
+    assert content == _srt_bytes(expected)
+    assert content.endswith(_srt_bytes("FRIEND\n"))
+    assert b"LATER" not in content
 
     stdout_lines = capsys.readouterr().out.splitlines()
     assert "  no transcript for clip-c, skipping captions for this segment" in stdout_lines
@@ -168,5 +177,7 @@ def test_master_srt_zero_length_word_inside_segment_gets_minimum_duration(tmp_pa
 
     render.build_master_srt(edl, edit_dir, out_path)
 
-    assert out_path.read_text() == "1\n00:00:00,500 --> 00:00:00,900\nHI\n"
+    assert out_path.read_bytes() == _srt_bytes(
+        "1\n00:00:00,500 --> 00:00:00,900\nHI\n"
+    )
     capsys.readouterr()
