@@ -349,7 +349,6 @@ def _sung_bars(spec, chroma_at):
                     parts.append((k, t + frac0 * src_bar, frac * src_bar, int(round(s.get("pitch_st", 0.0)))))
             out.append({"mix_bar": m, "voice": voice, "parts": parts})
     return out
-    return out
 
 
 # ---------------------------------------------------------------- Phase 4: where in the bed does the voice fit?
@@ -424,9 +423,12 @@ def find_bed(spec, source="bed", max_shift=FIND_MAX_SHIFT, top=10, grid=True):
         raise ValueError(f"the vocal never sings over {source!r}")
     lo = min(e["from_bar"] for e in entries)
     hi = max(e["from_bar"] + e["bars"] for e in entries)
+    ref_bars = [b for lv in spec.get("levels", []) if lv.get("sources") == [source] for b in lv.get("ref_bars", [])]
+    bound_lo = min([lo, *ref_bars])
+    bound_hi = max([hi, *ref_bars])
     src_bar = s["beat_s"] * bpb
-    d_min = math.ceil(-(t_bar(lo)) / src_bar - 1e-9)
-    d_max = math.floor((dur - t_bar(hi)) / src_bar + 1e-9)
+    d_min = math.ceil(-(t_bar(bound_lo)) / src_bar - 1e-9)
+    d_max = math.floor((dur - t_bar(bound_hi)) / src_bar + 1e-9)
     scale = spec.get("scale_pcs")
 
     def key_share(delta, st):
@@ -452,8 +454,8 @@ def find_bed(spec, source="bed", max_shift=FIND_MAX_SHIFT, top=10, grid=True):
     current = judge(0, int(round(s.get("pitch_st", 0.0))))
     cands = [judge(dl, st) for dl in range(d_min, d_max + 1) for st in range(-max_shift, max_shift + 1)]
     def rank(c):
-        return (not c["passes"], abs(c["shift_st"]), c["share"] if c["share"] is not None else 1.0,
-                -(c["key_share"] or 0.0), abs(c["delta_bars"]))
+        return (not c["passes"], not c.get("grid_ok", True), abs(c["shift_st"]),
+                c["share"] if c["share"] is not None else 1.0, -(c["key_share"] or 0.0), abs(c["delta_bars"]))
 
     cands.sort(key=rank)
     reasons = []
@@ -468,7 +470,7 @@ def find_bed(spec, source="bed", max_shift=FIND_MAX_SHIFT, top=10, grid=True):
             clear = [w for w in win if w["on_beat"] > 1.15 * w["off_beat"]]      # as automix's preflight
             c["grid_drift_ms"] = max((abs(w["best_shift_ms"]) for w in clear), default=None)
             c["grid_ok"] = c["grid_drift_ms"] is None or c["grid_drift_ms"] <= GRID_DRIFT_MS
-        cands = sorted(checked, key=lambda c: (not c["grid_ok"],) + rank(c)) + cands[top * 3:]
+        cands = sorted(checked, key=rank) + cands[top * 3:]
     if not any(c["passes"] for c in cands):
         reasons.append(f"no stretch of {Path(path).name} fits the vocal within {max_shift} st: bar clashes or key share "
                        f"below {KEY_SHARE_MIN} everywhere; try another bed recording")
@@ -479,8 +481,8 @@ def find_bed(spec, source="bed", max_shift=FIND_MAX_SHIFT, top=10, grid=True):
 def apply_bed(spec, cand, source="bed", margin_s=2.0):
     """A copy of `spec` with `source` moved to a find_bed candidate: every bed entry's `from_bar` and every level
     group's `ref_bars` (both counted in the source's own bars) move by the candidate's bars, the pitch shift is
-    the candidate's, and the excerpt the renderer decodes (and the grid check range) covers the new stretch.
-    The spec passed in is not changed."""
+    the candidate's, and the excerpt the renderer decodes covers both the new stretch and any level-reference
+    windows (while `check_grid` covers the played stretch). The spec passed in is not changed."""
     new = json.loads(json.dumps(spec))
     dl = cand["delta_bars"]
     for e in new.get("beds", []):
@@ -491,9 +493,14 @@ def apply_bed(spec, cand, source="bed", margin_s=2.0):
             lv["ref_bars"] = [b + dl for b in lv["ref_bars"]]
     s = new["sources"][source]
     s["pitch_st"] = float(cand["shift_st"])
-    ex = [round(max(0.0, cand["starts_s"] - margin_s), 2), round(cand["ends_s"] + margin_s, 2)]
-    s["excerpt"] = ex
-    s["check_grid"] = list(ex)
+    bpb = new.get("beats_per_bar", 4)
+    ref_times = [s.get("offset_s", 0.0) + s["beat_s"] * (s.get("downbeat_index", 0) + bpb * b)
+                 for lv in new.get("levels", []) if source in lv.get("sources", [])
+                 for b in lv.get("ref_bars", [])]
+    ex_lo = min([cand["starts_s"], *ref_times])
+    ex_hi = max([cand["ends_s"], *ref_times])
+    s["excerpt"] = [round(max(0.0, ex_lo - margin_s), 2), round(ex_hi + margin_s, 2)]
+    s["check_grid"] = [round(max(0.0, cand["starts_s"] - margin_s), 2), round(cand["ends_s"] + margin_s, 2)]
     return new
 
 

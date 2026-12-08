@@ -328,6 +328,63 @@ class FindBed(unittest.TestCase):
         self.assertEqual(new["sources"]["bed"]["check_grid"], ex)
         self.assertTrue(ps.overlap_harmony(new)["bed"]["compatible"])
 
+    def test_grid_drift_demotes_among_passing_but_never_ranks_a_failing_stretch_first(self):
+        # PR #8 review: bars 0-7 clash (F# major) and bars 8-15 pass (C major). Even if the passing stretch has
+        # excessive grid drift and every failing stretch has a steady grid, --top 1 must still keep the passing pick.
+        spec = self.make([[6, 10, 1]] * 8 + [[0, 4, 7]] * 8)
+
+        def fake_drift(x, sr, beat_s, offset_s, t0, t1):
+            # offset_s = 0 - a, where a = max(0, starts_s - 1). Passing stretch starts at 16 s (a = 15 s).
+            drifting = offset_s < -10.0
+            return [{"on_beat": 2.0, "off_beat": 1.0, "best_shift_ms": 60.0 if drifting else 2.0}]
+
+        with unittest.mock.patch("automix_scorecard.grid_drift", side_effect=fake_drift):
+            r = ps.find_bed(spec, max_shift=0, top=1, grid=True)
+        best = r["candidates"][0]
+        self.assertTrue(best["passes"], best)
+        self.assertFalse(best["grid_ok"], best)
+        self.assertEqual(best["delta_bars"], 8, best)
+
+        # When a second passing stretch has a steady grid (here bars 0-7 at -2 st in D major), it beats the
+        # drifting passing stretch, while both stay ahead of failing stretches.
+        spec2 = self.make([[2, 6, 9]] * 8 + [[0, 4, 7]] * 8)
+        with unittest.mock.patch("automix_scorecard.grid_drift", side_effect=fake_drift):
+            r2 = ps.find_bed(spec2, max_shift=2, top=10, grid=True)
+        self.assertEqual((r2["candidates"][0]["delta_bars"], r2["candidates"][0]["shift_st"]), (0, -2), r2["candidates"][:3])
+        self.assertTrue(r2["candidates"][0]["passes"] and r2["candidates"][0]["grid_ok"])
+        passing_idx = [i for i, c in enumerate(r2["candidates"]) if c["passes"]]
+        failing_idx = [i for i, c in enumerate(r2["candidates"]) if not c["passes"]]
+        if failing_idx:
+            self.assertLess(max(passing_idx), min(failing_idx), r2["candidates"])
+
+    def test_ref_bars_outside_the_played_span_stay_in_recording_bounds_and_excerpt(self):
+        # PR #8 review: level-normalization ref_bars can lie before or after the played bed span.
+        # Case 1: ref_bars [14, 16] after played bars [4, 12] in a 20-bar recording -> max delta is +4, not +8.
+        spec_after = self.make([[6, 10, 1]] * 8 + [[0, 4, 7]] * 12)
+        spec_after["beds"][0]["from_bar"] = 4
+        spec_after["levels"][0]["ref_bars"] = [14, 16]
+        r_after = ps.find_bed(spec_after, max_shift=0, top=50, grid=False)
+        self.assertEqual(sorted({c["delta_bars"] for c in r_after["candidates"]}), list(range(-4, 5)))
+        best_after = r_after["candidates"][0]
+        self.assertEqual(best_after["delta_bars"], 4, best_after)
+        new_after = ps.apply_bed(spec_after, best_after)
+        self.assertEqual(new_after["levels"][0]["ref_bars"], [18, 20])
+        self.assertLessEqual(new_after["sources"]["bed"]["excerpt"][0], 16.0)        # played starts at bar 8 (16 s)
+        self.assertGreaterEqual(new_after["sources"]["bed"]["excerpt"][1], 40.0)     # ref_bars ends at bar 20 (40 s)
+        self.assertEqual(new_after["sources"]["bed"]["check_grid"], [14.0, 34.0])    # played stretch [16, 32] +- 2 s
+
+        # Case 2: ref_bars [2, 6] before played bars [8, 16] in a 20-bar recording -> min delta is -2, not -8.
+        spec_before = self.make([[0, 4, 7]] * 20)
+        spec_before["beds"][0]["from_bar"] = 8
+        spec_before["levels"][0]["ref_bars"] = [2, 6]
+        r_before = ps.find_bed(spec_before, max_shift=0, top=50, grid=False)
+        self.assertEqual(sorted({c["delta_bars"] for c in r_before["candidates"]}), list(range(-2, 5)))
+        cand_neg2 = [c for c in r_before["candidates"] if c["delta_bars"] == -2][0]
+        new_before = ps.apply_bed(spec_before, cand_neg2)
+        self.assertEqual(new_before["levels"][0]["ref_bars"], [0, 4])
+        self.assertEqual(new_before["sources"]["bed"]["excerpt"][0], 0.0)            # ref_bars starts at bar 0 (0 s)
+        self.assertGreaterEqual(new_before["sources"]["bed"]["excerpt"][1], 28.0)    # played ends at bar 14 (28 s)
+
 
 class SlotPickups(unittest.TestCase):
     """A beat-locked sung line that starts before its downbeat must have that downbeat land on a mix bar line."""
