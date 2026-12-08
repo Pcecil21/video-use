@@ -118,6 +118,7 @@ def test_grade_presets_resolve_grade_filter_preset_names_use_get_preset(
     assert render.resolve_grade_filter("unknown_one") == "unknown_one"
     out = capsys.readouterr().out
     assert out == "warning: unknown preset 'unknown_one', using as raw filter\n"
+    assert calls == ["my-preset_2", "unknown_one"]
 
 
 def test_grade_presets_resolve_path_absolute_and_relative(tmp_path):
@@ -141,7 +142,7 @@ def test_grade_presets_run_echoes_first_six_arguments_and_checks(
 
     seven = ["a", "b", "c", "d", "e", "f", "g"]
     render.run(seven)
-    assert capsys.readouterr().out == "  $ a b c d e f …\n"
+    assert capsys.readouterr().out == "  $ a b c d e f \u2026\n"
 
     six = ["a", "b", "c", "d", "e", "f"]
     render.run(six)
@@ -162,7 +163,11 @@ def test_grade_presets_run_echoes_first_six_arguments_and_checks(
         (["a", "b"], {"check": True}),
     ]
 
-    _install_fake_run(monkeypatch, exc=subprocess.CalledProcessError(3, ["z"]))
+    failing_calls = _install_fake_run(
+        monkeypatch, exc=subprocess.CalledProcessError(3, ["z"])
+    )
     with pytest.raises(subprocess.CalledProcessError) as exc:
         render.run(["z"], quiet=True)
     assert exc.value.returncode == 3
+    assert failing_calls == [(["z"], {"check": True})]
+    assert capsys.readouterr().out == ""
