@@ -13,6 +13,7 @@ Pete wants distinctive, emotionally convincing music with memorable electronic h
 
 ## After rendering
 
+- For FFmpeg excerpts, check the requested start against the duration of the actual input file. Render with `-abort_on empty_output` and check the exit code. Before opening a preview in a chat, decode the complete output with `ffmpeg -nostdin -v error -xerror -abort_on empty_output -i "$preview" -map 0:a:0 -f null -`. A seek past the end of a short stem can leave an MP3 containing only a header.
 - Verify the exported audio: phrase/pickup timing, competing voices, transitions, clipping, levels, duration and ending. Report assumptions separately. A numerical pass or aesthetics-model score is not a listening verdict.
 - Audition when a real listening capability is available. Otherwise identify the preview as unreviewed and ask one focused listening question. Do not claim warmth, emotion, commercial polish, naturalness, or a successful drop from the script or measurements alone.
 - Before extending a new direction, use Pete's response to the short preview. This is a creative review, not a new permission requirement; an explicit request for a full render still controls scope, with uncertainty disclosed.

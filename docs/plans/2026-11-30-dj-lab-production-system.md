@@ -235,3 +235,38 @@ the gate may refuse drafts Pete would like. `--allow-clash` is the way through, 
   8-12 dB under the voice in its range. "Underwater" described the vocal's own processing, not the music; no
   feedback in the archive names a competing lead, so this check has no listening verdict to confirm it yet.
 - Both are in `passage.py check`; `passage.py lead <run>` runs the lead check alone.
+
+## Phase 4, first slice: bed passage discovery (2026-12-04)
+
+Why: Draft-Trio-01's Rio Grande bed clashed with the Holocene vocal (Pete 3/5, "chords clash"). Fixing it by
+pitch alone was the wrong lever: -5 st cleared the clash count and Pete heard it as "processed" (4/5); +4 st
+passed the clash count (3/18) but failed the render scorecard's key share (verses 0.46/0.51). The two harmony
+measures disagreed, and only a pitch shift was ever searched.
+
+- `passage.find_bed(spec, source, max_shift=2)`: the spec's placed voice against every whole-bar stretch of the
+  bed recording. All of the source's bed entries move together, so their shape is kept. Shifts are limited to
+  +-2 st. Each candidate gets the same bar-by-bar clash count as `overlap_harmony` (via the shared
+  `_sung_bars`) and the bed's key share on `scale_pcs`. It passes only when both pass (key share >= 0.55, the
+  scorecard gate). Ranking: passing, then smallest shift, then fewest clashing bars. The top candidates also get
+  the scorecard's constant-grid check on their stretch, and a stretch the grid does not hold is demoted.
+- `passage.apply_bed(spec, cand)`: a new spec. It moves every bed `from_bar` and level `ref_bars` (source bars),
+  sets `pitch_st`, and sets `excerpt`/`check_grid` to cover the new stretch. The input spec is untouched.
+- CLI: `passage.py find-bed <spec> [--max-shift 2] [--top 10] [--no-grid] [--write <new spec> [--pick N]]`.
+  It never overwrites an existing file.
+- Tests (`FindBed`, synthetic chords):
+  - finds the fitting stretch;
+  - prefers no shift over a shift;
+  - never exceeds the shift limit, and says when nothing fits;
+  - keeps candidates inside the file;
+  - fails a candidate on key share even when no bar clashes;
+  - moves every bar reference and leaves the input spec unchanged.
+- Draft-Trio-01 rev 4 (`spec-v4.json`, run d666035b79d1):
+  - The top pick moves the bed 43 bars earlier, to 332.7-421.6 s, at 0 st. It has 0 of 22 sung bars clashing,
+    bed key share 0.977 and grid drift 2 ms.
+  - `check`: 0 of 18 bed bars clash.
+  - Scorecard PASSED: verse key share 0.96/0.91 (rev 2 0.78/0.76; rev 3 0.46/0.51).
+  - Caveat: the stretch is a sustained, drumless passage. The beat tracker found 0-4 beats there, and the
+    scorecard's beat offset in the intro and verses is a warning (36-50 ms, with no clear pulse to lock to).
+  - Pete listened: "Sounds very good", rated 5/5 (2026-12-04). A rating, not an approval.
+- Open: find-bed searches one recording. Searching other library songs for a bed is the next slice. Its judged
+  bar count (22) includes the build bars where the drop also plays, which `check` files under "drop".
