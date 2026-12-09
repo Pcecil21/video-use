@@ -25,6 +25,20 @@ def to_transcript(segments, duration, language, model, source):
 
 
 def main(argv):
+    if argv == ["--activity-batch"]:
+        # Validate sentence tails even when the backing music continues between spoken words.
+        from faster_whisper.audio import decode_audio
+        from faster_whisper.vad import VadOptions, get_speech_timestamps
+
+        options = VadOptions(threshold=0.5, min_speech_duration_ms=100, min_silence_duration_ms=140,
+                             speech_pad_ms=0)
+        out = {}
+        for rid, file in json.load(sys.stdin).items():
+            audio = decode_audio(file, sampling_rate=16000)
+            spans = get_speech_timestamps(audio, options)
+            out[rid] = [[s["start"] / 16000, s["end"] / 16000] for s in spans]
+        json.dump(out, sys.stdout)
+        return 0
     from faster_whisper import WhisperModel           # only in the whisper-writer environment
 
     audio, out = argv[0], Path(argv[1])

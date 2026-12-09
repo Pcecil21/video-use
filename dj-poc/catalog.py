@@ -192,6 +192,10 @@ def _spans(field, items, duration):
     elif field == "windows":                                       # score-video: key per 10 s window
         out = [("harmonic_window", w.get("key"), w.get("margin"), w["start"], w["end"]) for w in items
                if isinstance(w, dict) and w.get("key")]
+    elif field in ("build_drops", "clean_lines"):
+        # Preserve the edit points and evidence together on the source recording's clock.
+        name = "build_to_vocal_free_drop" if field == "build_drops" else "clean_spoken_line"
+        out = [(name, w, None, w["start"], w["end"]) for w in items]
     return out
 
 
@@ -224,6 +228,7 @@ def record_analysis(db, recording, analyzer, version, settings, payload, source,
     rid = _rid(recording)
     settings_json, settings_sha = json.dumps(settings or {}, sort_keys=True), _settings_sha(settings)
     with closing(connect(db)) as c, c:
+        c.execute("BEGIN IMMEDIATE")
         _require(c, rid)
         row = c.execute("SELECT id FROM analyses WHERE recording=? AND analyzer=? AND version=? AND settings_sha=?",
                         (rid, analyzer, version, settings_sha)).fetchone()
