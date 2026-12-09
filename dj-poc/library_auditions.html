@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ableton audition index</title>
+<style>
+:root{color-scheme:dark;--bg:#161915;--surface:#20241f;--line:#454d40;--ink:#f0f2eb;--soft:#bdc5b5;--green:#c3ec98;--warn:#ffd38b}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.48 "Instrument Sans","Segoe UI",sans-serif}
+main{max-width:1120px;margin:auto;padding:clamp(20px,5vw,66px) clamp(16px,4vw,48px) 60px}h1{font-size:clamp(2.1rem,5vw,3.8rem);line-height:1.05;letter-spacing:-.045em;margin:0 0 24px}
+button,input{font:inherit}button,a,summary{cursor:pointer}button{border:1px solid var(--line);border-radius:5px;padding:7px 12px;background:var(--surface);color:var(--ink)}
+button:hover,button:focus-visible{border-color:var(--green)}a{color:var(--green)}:focus-visible{outline:2px solid var(--green);outline-offset:2px}
+nav,.filters{display:flex;gap:9px;align-items:center;flex-wrap:wrap;margin:16px 0}
+nav button[aria-pressed="true"]{background:var(--green);border-color:var(--green);color:#1b2115;font-weight:650}
+#search{flex:1;min-width:180px;background:var(--surface);border:1px solid var(--line);color:var(--ink);border-radius:5px;padding:9px 12px}
+.soft,.description,small{color:var(--soft)}.description{max-width:80ch;margin:12px 0 18px}.player{background:var(--surface);border:1px solid var(--line);border-radius:7px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}audio{height:38px;max-width:100%}
+.player span{display:block}h2{font-size:1.08rem;letter-spacing:-.01em;margin:0}.result{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:12px;padding:18px 0;border-bottom:1px solid var(--line)}.result p{margin:5px 0 0}.cue{font:14px/1.5 "IBM Plex Mono",Consolas,monospace;color:var(--green)}
+.actions{display:flex;gap:10px;align-items:start;flex-wrap:wrap;font-size:.89rem}.actions a{padding:8px 0}.warn{color:var(--warn);margin-left:8px}
+details{margin-top:30px}summary{color:var(--soft)}.inventory{padding-left:20px}.inventory li{margin:5px 0}.file{word-break:break-word;color:var(--soft);font-size:.87rem}
+@media(max-width:640px){.result{grid-template-columns:1fr}.actions{justify-content:flex-start}.player audio{width:100%}}
+</style></head><body><main>
+<h1>Ableton audition index</h1>
+<nav aria-label="Saved searches"><button id="music" type="button">Eight-bar builds into drops</button><button id="speech" type="button">Clean spoken lines under 12s</button></nav>
+<p id="description" class="description"></p>
+<div class="filters"><input type="search" id="search" aria-label="Filter results" placeholder="Filter by file, speaker, or words"><label id="stableFilter"><input id="stable" type="checkbox"> Hide uncertain downbeats</label><label id="quietFilter" hidden><input id="quiet" type="checkbox"> Quiet tail only</label></div>
+<div class="player"><div><strong id="playing">Audition player</strong><span id="cue" class="cue">Choose a result to play its cue.</span></div><audio controls id="audio" preload="none"></audio></div>
+<p id="count" class="soft" aria-live="polite"></p><div id="results"></div>
+<details><summary id="coverage"></summary><ul id="inventory" class="inventory"></ul></details>
+</main><script id="data" type="application/json">__INDEX_DATA__</script>
+<script>
+const data=JSON.parse(document.getElementById('data').textContent);
+const el=id=>document.getElementById(id);
+const audio=el('audio');
+let mode='music',active=null;
+function node(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n}
+function stamp(s){const ms=Math.round(s*1000);return Math.floor(ms/60000)+':'+String(Math.floor(ms/1000)%60).padStart(2,'0')+'.'+String(ms%1000).padStart(3,'0')}
+function times(r){return stamp(r.start)+' – '+stamp(r.end)}
+function stopAtEnd(){if(active&&!audio.paused&&audio.currentTime>=active.end){audio.pause();audio.currentTime=active.end}}
+audio.addEventListener('timeupdate',stopAtEnd);setInterval(stopAtEnd,45);
+audio.addEventListener('play',()=>{if(active&&(audio.currentTime>=active.end-.03||audio.currentTime<active.start))audio.currentTime=active.start});
+audio.addEventListener('error',()=>{if(active)el('cue').textContent='Playback unavailable. Open the source file and use '+times(active.row)+'.'});
+function play(r){
+  audio.pause();active={row:r,start:r.cue_href?0:r.start,end:r.cue_href?r.end-r.start:r.end};el('playing').textContent=r.title;el('cue').textContent=times(r);
+  audio.src=r.cue_href||r.uri+'#t='+r.start+','+r.end;audio.currentTime=active.start;
+  audio.play().catch(()=>{if(active?.row===r)el('cue').textContent='Use the audio controls or open the source at '+stamp(r.start)+'.'});
+}
+function render(){
+  const music=mode==='music',q=el('search').value.trim().toLowerCase(),group=data[mode];
+  for(const k of ['music','speech'])el(k).setAttribute('aria-pressed',String(k===mode));
+  el('stableFilter').hidden=!music;el('quietFilter').hidden=music;
+  el('description').textContent=music?'Play the eight-bar lead-in and the first two bars of the drop. Bar 1 is the first tracked downbeat in the source file. Times stay on the original recording clock. All downbeats are estimates.':'Cuts include a short tail after the final word. Each line matches a complete sentence in the clip notes, passes the transcript profanity check, and ends before the next utterance. Original background sound may remain.';
+  const hits=group.rows.filter(r=>(music?(!el('stable').checked||!r.uncertain):(!el('quiet').checked||r.boundary==='quiet audio tail'))&&[r.file,r.title,r.speaker,r.text||'',r.reference||''].join(' ').toLowerCase().includes(q));
+  el('count').textContent=hits.length+' matching '+(music?'passages':'lines')+' across '+new Set(hits.map(r=>r.file)).size+' files';
+  const results=el('results');results.replaceChildren();
+  for(const r of hits){
+    const row=node('article',undefined,'result'),body=node('div'),actions=node('div',undefined,'actions');
+    body.append(node('h2',music?r.title:r.text));
+    body.append(node('p',music?('Build '+stamp(r.start)+' · drop '+stamp(r.drop)+' · out '+stamp(r.end)):times(r)+' · '+r.duration.toFixed(2)+' s','cue'));
+    if(music){
+      body.append(node('p','Build bars '+r.first_bar+'–'+r.last_bar+' · drop bars '+r.drop_bar+'–'+r.clear_through_bar+' · '+r.build));
+      const phase=r.uncertain?'Uncertain downbeat · '+r.downbeat_note:'Locally consistent downbeat estimate';
+      body.append(node('small',phase+(r.ordinal_uncertain?' · Approximate source bar numbers; the earlier grid is irregular.':''),r.uncertain||r.ordinal_uncertain?'warn':'soft'));
+    } else {
+      body.append(node('p',r.speaker+' · '+r.title+' · '+r.boundary));
+      if(r.match<1)body.append(node('small','Clip notes: “'+r.reference+'”','soft'));
+    }
+    body.append(node('p',r.file,'file'));
+    const btn=node('button','Play cue');btn.type='button';btn.addEventListener('click',()=>play(r));
+    const link=node('a','Open file');link.href=r.uri;link.target='_blank';link.rel='noopener';
+    actions.append(btn);
+    if(r.cue_href){const wav=node('a','WAV cue');wav.href=r.cue_href;wav.download='';actions.append(wav)}
+    actions.append(link);row.append(body,actions);results.append(row);
+  }
+  if(!hits.length)results.append(node('p','No matching cues for this filter.'));
+  el('coverage').textContent='Indexed '+(music?'recordings':'speech clips')+' ('+group.inventory.length+')';
+  const inv=el('inventory');inv.replaceChildren();
+  for(const t of group.inventory){
+    const line=node('li',t.title+' · '+t.count+' matches');
+    if(music)line.append(node('small',t.bars?' · '+t.bars+' tracked bar intervals, bar 1 at '+stamp(t.first_downbeat):' · insufficient beat evidence'));
+    inv.append(line);
+  }
+}
+for(const k of ['music','speech'])el(k).addEventListener('click',()=>{mode=k;el('search').value='';render()});
+el('search').addEventListener('input',render);el('stable').addEventListener('change',render);el('quiet').addEventListener('change',render);render();
+</script></body></html>
