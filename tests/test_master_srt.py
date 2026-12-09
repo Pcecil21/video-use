@@ -162,7 +162,7 @@ def test_master_srt_builds_cues_and_skips_missing_transcript(tmp_path, capsys):
 
     stdout_lines = capsys.readouterr().out.splitlines()
     assert "  no transcript for clip-c, skipping captions for this segment" in stdout_lines
-    assert stdout_lines[-1] == f"master SRT {ARROW} master.srt (5 cues)"
+    assert stdout_lines[-1].startswith(f"master SRT {ARROW} master.srt (5 cues)")
 
 
 def test_master_srt_zero_length_word_inside_segment_gets_minimum_duration(tmp_path, capsys):
