@@ -178,6 +178,37 @@ A recording is its content (SHA-256), not its path. Since 2026-12-01:
 
 Re-rendering a historical spec with current code is a new render, not the old one: the We Coming rev-4 spec rendered on 2026-12-01 differs from run `6cba9b9d8c` by −26 dB because commit `a32fbe6` changed the speech EQ and delay. A rating belongs to the run it was given to.
 
+## Search the Ableton audition index
+
+Run from `dj-poc` with the DJ environment. Both searches return original file paths and cue times. The music search also returns the drop time and source bar numbers. A candidate needs eight bars of development, a low-frequency attack on the landing, and at least two bars with no detected foreground vocal. The speech search uses local word timings, the clip notes, and evidence that the voice finishes before the cut. The full padded line must fit under 12 seconds.
+
+~~~powershell
+& $py library_index.py find build-drop
+& $py library_index.py find clean-line --contains "inner voice"
+& $py library_index.py map "Liberation (Extended Mix)"
+& $py library_index.py report --clips --out 'D:\Videos\DJ-Blend-PoC\Ableton Audition Index'
+~~~
+
+Open `Audition index.html` for playback and filtering, or use `Audition cues.csv` as a cue sheet. **Quiet tail only** selects spoken lines with measured decay after the final word. With `--clips`, each result also has a WAV for dragging into Live. Add the export folder to Live’s Places to search cue filenames by spoken words, song, or build bars. Exports preserve the original sample rate, channels, and gain. Cues with decoded peaks beyond the 24-bit PCM range use 32-bit float. Keep the two cue folders beside the HTML to play them on another computer. Count bar 1 from the first tracked source downbeat. A steady local grid can follow an irregular intro, so the report flags approximate source bar numbers separately. Source timestamps remain usable in either case.
+
+`library_index.py build` reuses the frozen cohort in `<catalog folder>/ableton-index/scope.json`. On first use it selects existing four-stem sets and the current Voice-Gems clips. It records analyses and search results in the catalog, caches transcripts by recording hash, and never invokes stem separation. The local whisper-writer environment and installed medium model are required for a fresh speech build.
+
+### Compare one line over two drops in Ableton
+
+Choose one spoken line and two build passages by title or by a few words from the line. If a recording has several builds, append the source start time printed by `find`. Run this example from `dj-poc`.
+
+~~~powershell
+$py = "$env:LOCALAPPDATA\dj-mix\venv\Scripts\python.exe"
+$take = Get-Date -Format 'yyyyMMdd-HHmmss'
+& $py library_index.py compare --speech 'Come out the other side' --build-a 'Born Slippy' --build-b 'Beyond Beliefs@0:00.260' --riff 'Money For Nothing' --bpm 136 --out "D:\Videos\DJ-Blend-PoC\Dive-After-Dark\First Drop $take Project"
+~~~
+
+Use a new output folder for each render. Use `--plan-only` to see the source ranges, exact placement and downbeat warnings before rendering. The optional `--riff` selects an indexed drop whose instrumental pickup, two-bar hook and bass are shared by both takes. It defaults to build A. The complete spoken line keeps its recorded speed. A cataloged vocal stem is used when available.
+
+Open `First drop comparison.als` in Live. A starts at bar 1 and B at bar 13. The drum returns are at bars 9 and 21. The voice and hook use the same sample files and relative musical positions in both takes. The chord and bass stems of each build fade out before the common hook. Clip annotations, drop locators and `Cue sheet.txt` retain the original source times and grid warnings. Audition `Preview A.wav` and `Preview B.wav` at the same volume. To move the set, take the whole project folder, including `Samples`.
+
+The command reads the existing cue index, FFmpeg, Rubber Band and the installed Live 12 Core Library. Pass `--live-resources` if Live is installed outside the usual location. All new audio and project files are generated locally.
+
 ## Tests
 
 ~~~powershell
