@@ -22,7 +22,13 @@ SPEC = importlib.util.spec_from_file_location(MODULE_NAME, MODULE_PATH)
 assert SPEC and SPEC.loader
 render = importlib.util.module_from_spec(SPEC)
 sys.modules[MODULE_NAME] = render
-SPEC.loader.exec_module(render)
+# Do not write a .pyc under helpers/__pycache__ (outside tmp_path) on load.
+_saved_dont_write_bytecode = sys.dont_write_bytecode
+sys.dont_write_bytecode = True
+try:
+    SPEC.loader.exec_module(render)
+finally:
+    sys.dont_write_bytecode = _saved_dont_write_bytecode
 
 
 def install_fake_run(monkeypatch, render_module, edit_dir):
@@ -145,14 +151,21 @@ def test_concat_segments_removes_list_file_and_prints_name(
     assert not (edit_dir / "_concat.txt").exists()
 
     out = capsys.readouterr().out
+    # The output name must appear as an exact whitespace-separated token, so a
+    # different name that merely contains it (e.g. "base.mp4.bak") would fail.
     matching = [
-        line for line in out.splitlines() if "concat" in line and out_name in line
+        line
+        for line in out.splitlines()
+        if "concat" in line and out_name in line.split()
     ]
     assert len(matching) == 1
 
 
 def test_concat_segments_empty_segment_list(monkeypatch, tmp_path):
     edit_dir = _make_edit_dir(tmp_path)
+    # A segment file exists under tmp_path, but the list passed in is empty.
+    seg_a = _make_segment(tmp_path, "seg_a.mp4")
+    assert seg_a.exists()
     calls, list_texts, parent_dir_existed = install_fake_run(
         monkeypatch, render, edit_dir
     )
