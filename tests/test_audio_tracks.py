@@ -1,7 +1,8 @@
 """helpers/transcribe.py: count_audio_tracks and extract_audio commands.
 
-Every test here is hermetic. The module is loaded by file path with a fake
-``requests`` installed first, so no network call can happen. The helper's own
+Every test here is hermetic. The module is loaded by file path; a fake
+``requests`` is installed first only when the real package is missing, and no
+test calls requests, so no network call can happen. The helper's own
 subprocess ``run`` callable is replaced through monkeypatch with a recorder, so
 ffprobe and ffmpeg are never run. All paths are invented relative names.
 """
@@ -25,14 +26,21 @@ FFPROBE_KWARGS = {"capture_output": True, "text": True}
 
 @pytest.fixture
 def transcribe(monkeypatch):
-    """Load transcribe.py against a fake requests module."""
+    """Load transcribe.py, with a fake requests module only if none is installed.
 
-    def fake_post(*args, **kwargs):
-        raise AssertionError("network call attempted")
+    An installed ``requests`` is left in place; no test here calls it.
+    """
+    fake_requests = None
+    try:
+        importlib.import_module("requests")
+    except ImportError:
 
-    fake_requests = types.ModuleType("requests")
-    fake_requests.post = fake_post
-    monkeypatch.setitem(sys.modules, "requests", fake_requests)
+        def fake_post(*args, **kwargs):
+            raise AssertionError("network call attempted")
+
+        fake_requests = types.ModuleType("requests")
+        fake_requests.post = fake_post
+        monkeypatch.setitem(sys.modules, "requests", fake_requests)
 
     spec = importlib.util.spec_from_file_location(
         "video_use_audio_tracks", MODULE_PATH
@@ -40,7 +48,8 @@ def transcribe(monkeypatch):
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    assert module.requests is fake_requests
+    if fake_requests is not None:
+        assert module.requests is fake_requests
     return module
 
 
