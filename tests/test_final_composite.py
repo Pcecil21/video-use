@@ -137,8 +137,8 @@ def test_final_composite_subtitles_are_applied_last(monkeypatch, tmp_path):
     subs = tmp_path / "master's.srt"
     subs.write_text("", encoding="utf-8")
     esc = render.escape_subtitles_path(subs)
-    tail = esc[esc.index("master"):]
-    assert tail == "master\\'s.srt"
+    # Containment check, independent of the parent directory's name.
+    assert "master\\'s.srt" in esc
     style = render.SUB_FORCE_STYLE
 
     # With one overlay: subtitles follow the overlay chain, no null filter.
@@ -170,8 +170,14 @@ def test_final_composite_subtitles_are_applied_last(monkeypatch, tmp_path):
     fc_index = cmd.index("-filter_complex")
     assert cmd[2:fc_index] == ["-i", "base.mp4"]
     fc = cmd[fc_index + 1]
-    # The real code feeds the base video label into the subtitles filter.
-    assert fc == "[0:v]subtitles='" + esc + "':force_style='" + style + "'[outv]"
+    # The brief's filter for this case is the subtitles filter below. The real
+    # code (helpers/render.py, current = "[0:v]" when there are no overlays)
+    # prefixes it with the base video label, so pin both: the brief's text
+    # and the exact "[0:v]" input label the existing code emits.
+    expected_subs = "subtitles='" + esc + "':force_style='" + style + "'[outv]"
+    assert fc.endswith(expected_subs)
+    assert fc == "[0:v]" + expected_subs
+    assert ";" not in fc.replace(esc, "").replace(style, "")
     assert "master's.srt" not in fc
     assert cmd[cmd.index("-map") + 1] == "[outv]"
 
