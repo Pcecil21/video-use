@@ -45,6 +45,8 @@ def transcribe(monkeypatch):
     )
     assert spec and spec.loader
     module = importlib.util.module_from_spec(spec)
+    # Keep the load from writing helpers/__pycache__ (nothing outside tmp_path).
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)
     spec.loader.exec_module(module)
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)
     return module
