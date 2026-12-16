@@ -175,31 +175,31 @@ def test_final_composite_subtitles_are_applied_last(monkeypatch, tmp_path):
     assert cmd[cmd.index("-map") + 1] == "[outv]"
 
 
-# Reconciliation of the subtitles-only filter (Codex REQUEST_CHANGES, TJ-031):
-# the brief asks for an exact filter beginning with "subtitles=", while
-# helpers/render.py (current = "[0:v]" when there are no overlays) emits the
-# base video input label first. Production code is out of scope, so the filter
-# is split into its input label and its filter body, and BOTH are pinned with
-# exact equality: the label is exactly "[0:v]" and the body is exactly the
-# brief's string, which begins with "subtitles=". Together they equal the whole
-# filter, so there is no partial (endswith) match left.
-BASE_LABEL = "[0:v]"
+# SUBTITLES-ONLY CONTRACT (reconciled, TJ-037 revision 2).
+#
+# The TJ-031 brief has two statements that conflict for this case. The
+# case-specific line asks for a complete filter beginning with "subtitles=".
+# The general behaviour description says the filter chain starts from the
+# base video label "[0:v]", which is what helpers/render.py does
+# (current = "[0:v]", then f"{current}subtitles=...").
+# This slice is tests-only and cannot change helpers/render.py. A test that
+# asserts a filter beginning with "subtitles=" would therefore fail against
+# the shipped code. The agreed contract is the observed behaviour. The
+# complete filter is exactly the string below, starting with "[0:v]subtitles=".
+# Every subtitles-only assertion in this file compares the whole filter for
+# equality with this one string. No prefix, suffix or split-label check is
+# used. If Pete reconciles the brief differently, change only this function.
+def expected_subtitles_only_filter(esc, style):
+    return "[0:v]subtitles='" + esc + "':force_style='" + style + "'[outv]"
 
 
 def expected_subtitles_body(esc, style):
+    """Subtitles filter body appended after an overlay chain's last label."""
     return "subtitles='" + esc + "':force_style='" + style + "'[outv]"
 
 
 def assert_subtitles_only_filter(fc, esc, style):
-    expected_body = expected_subtitles_body(esc, style)
-    assert expected_body.startswith("subtitles=")
-    label, body = fc[:len(BASE_LABEL)], fc[len(BASE_LABEL):]
-    assert label == BASE_LABEL
-    assert body == expected_body
-    assert body.startswith("subtitles=")
-    assert fc == BASE_LABEL + expected_body
-    # Exactly one filter: no ";" outside the escaped path and style text.
-    assert ";" not in fc.replace(esc, "").replace(style, "")
+    assert fc == expected_subtitles_only_filter(esc, style)
 
 
 def test_final_composite_prints_summary(monkeypatch, tmp_path, capsys):
@@ -220,7 +220,7 @@ def test_final_composite_prints_summary(monkeypatch, tmp_path, capsys):
 
 
 def test_final_composite_units(monkeypatch, tmp_path):
-    """Exact filter for the subtitles-only case, label and body pinned."""
+    """Exact complete filter for the subtitles-only case (agreed contract)."""
     subs = tmp_path / "unit.srt"
     subs.write_text("", encoding="utf-8")
     esc = render.escape_subtitles_path(subs)
@@ -233,8 +233,7 @@ def test_final_composite_units(monkeypatch, tmp_path):
     assert result is None
     assert len(calls) == 1
     fc = filter_of(calls[0][0])
-    assert_subtitles_only_filter(fc, esc, style)
-    assert fc == "[0:v]subtitles='" + esc + "':force_style='" + style + "'[outv]"
+    assert fc == expected_subtitles_only_filter(esc, style)
     assert "null[outv]" not in fc
     assert "overlay" not in fc
     assert "setpts" not in fc
@@ -298,9 +297,8 @@ def test_final_composite_cli(monkeypatch, tmp_path, capsys):
         "ffmpeg", "-y",
         "-i", "base.mp4",
         "-filter_complex",
-        "[0:v]" + expected_subtitles_body(esc, style),
+        expected_subtitles_only_filter(esc, style),
     ] + ENCODE_TAIL
-    assert_subtitles_only_filter(filter_of(cmd), esc, style)
     assert kwargs.get("check") is True
     lines = capsys.readouterr().out.splitlines()
     assert any("compositing" in line and "final.mp4" in line for line in lines)
