@@ -11,6 +11,9 @@ import pytest
 
 GRADE_PATH = Path(__file__).resolve().parent.parent / "helpers" / "grade.py"
 
+# U+2192 RIGHTWARDS ARROW, built from its code point so the source stays ASCII.
+ARROW = chr(0x2192)
+
 EXPECTED_CMD = [
     "ffprobe", "-v", "error",
     "-show_entries", "format=duration",
@@ -123,7 +126,9 @@ def test_auto_grade_rules_duration_probe_and_fallback(grade, monkeypatch):
     calls = grade.fake_state["calls"]
 
     # (a) probed duration is used
+    assert len(calls) == 0
     grade.auto_grade_for_clip(Path("clip.mp4"))
+    assert len(calls) == 1
     assert calls[-1][2] == 12.5
     assert len(probes) == 1
     assert probes[0] == EXPECTED_CMD
@@ -131,6 +136,7 @@ def test_auto_grade_rules_duration_probe_and_fallback(grade, monkeypatch):
     # (b) OSError falls back to 10 seconds
     behaviour["mode"] = "raise"
     grade.auto_grade_for_clip(Path("clip.mp4"))
+    assert len(calls) == 2
     assert calls[-1][2] == 10.0
     assert len(probes) == 2
     assert probes[1] == EXPECTED_CMD
@@ -139,17 +145,20 @@ def test_auto_grade_rules_duration_probe_and_fallback(grade, monkeypatch):
     behaviour["mode"] = "ok"
     behaviour["output"] = b"N/A\n"
     grade.auto_grade_for_clip(Path("clip.mp4"))
+    assert len(calls) == 3
     assert calls[-1][2] == 10.0
     assert len(probes) == 3
     assert probes[2] == EXPECTED_CMD
 
     # (d) explicit duration skips the probe
     grade.auto_grade_for_clip(Path("clip.mp4"), duration=3.0)
+    assert len(calls) == 4
     assert calls[-1][2] == 3.0
     assert len(probes) == 3
 
     # (e) zero duration is still explicit and skips the probe
     grade.auto_grade_for_clip(Path("clip.mp4"), duration=0.0)
+    assert len(calls) == 5
     assert calls[-1][2] == 0.0
     assert len(probes) == 3
 
@@ -157,6 +166,7 @@ def test_auto_grade_rules_duration_probe_and_fallback(grade, monkeypatch):
     behaviour["output"] = b"12.5\n"
     nested = Path("clips/my clip.mp4")
     grade.auto_grade_for_clip(nested)
+    assert len(calls) == 6
     assert calls[-1][2] == 12.5
     assert len(probes) == 4
     assert probes[3][:-1] == EXPECTED_CMD[:-1]
@@ -178,8 +188,8 @@ def test_auto_grade_rules_verbose_report(grade, capsys):
     assert capsys.readouterr().out == (
         "  auto-grade stats:\n"
         "    y_mean=0.480  y_range=0.720  sat_mean=0.250\n"
-        "    → contrast=1.030  gamma=1.000  sat=0.980\n"
-        "    → filter: eq=contrast=1.030:saturation=0.980\n"
+        "    " + ARROW + " contrast=1.030  gamma=1.000  sat=0.980\n"
+        "    " + ARROW + " filter: eq=contrast=1.030:saturation=0.980\n"
     )
 
     _set_stats(grade, 0.30, 0.125, 0.10)
@@ -187,8 +197,8 @@ def test_auto_grade_rules_verbose_report(grade, capsys):
     assert capsys.readouterr().out == (
         "  auto-grade stats:\n"
         "    y_mean=0.300  y_range=0.500  sat_mean=0.100\n"
-        "    → contrast=1.080  gamma=1.100  sat=1.040\n"
-        "    → filter: eq=contrast=1.080:gamma=1.100:saturation=1.040\n"
+        "    " + ARROW + " contrast=1.080  gamma=1.100  sat=1.040\n"
+        "    " + ARROW + " filter: eq=contrast=1.080:gamma=1.100:saturation=1.040\n"
     )
 
     _set_stats(grade, 0.36, 0.15, 0.25)
@@ -196,6 +206,6 @@ def test_auto_grade_rules_verbose_report(grade, capsys):
     assert capsys.readouterr().out == (
         "  auto-grade stats:\n"
         "    y_mean=0.360  y_range=0.600  sat_mean=0.250\n"
-        "    → contrast=1.047  gamma=1.060  sat=0.980\n"
-        "    → filter: eq=contrast=1.047:gamma=1.060:saturation=0.980\n"
+        "    " + ARROW + " contrast=1.047  gamma=1.060  sat=0.980\n"
+        "    " + ARROW + " filter: eq=contrast=1.047:gamma=1.060:saturation=0.980\n"
     )
