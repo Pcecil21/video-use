@@ -17,8 +17,8 @@ AUTO_STATS = {"y_mean": 0.5}
 REQUIRED_MSG = (
     "input and -o/--output are required unless using --analyze/--print-preset/--list-presets"
 )
-ARROW = "→"
-DASH = "—"
+ARROW = "\N{RIGHTWARDS ARROW}"  # U+2192
+DASH = "\N{EM DASH}"  # U+2014
 
 
 def _load_grade():
