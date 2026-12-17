@@ -254,10 +254,17 @@ def test_final_composite_cli(monkeypatch, tmp_path, capsys):
         Path("base.mp4"), overlays, srt, Path("final.mp4"), tmp_path
     )
     assert len(calls) == 1
-    assert filter_of(calls[0][0]) == (
+    expected_filter = (
         "[1:v]setpts=PTS-STARTPTS+0.5/TB[a1];"
         "[0:v][a1]overlay=enable='between(t,0.500,1.750)'[v1];"
         "[v1]subtitles='" + esc + "':force_style='" + render.SUB_FORCE_STYLE + "'[outv]"
     )
+    assert filter_of(calls[0][0]) == expected_filter
+    assert calls[0][0] == [
+        "ffmpeg", "-y",
+        "-i", "base.mp4",
+        "-i", str((tmp_path / "ov1.mov").resolve()),
+        "-filter_complex", expected_filter,
+    ] + ENCODE_TAIL
     lines = capsys.readouterr().out.splitlines()
     assert "  overlays: 1, subtitles: yes" in lines
