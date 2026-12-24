@@ -12,7 +12,7 @@ import pytest
 GRADE_PATH = Path(__file__).resolve().parent.parent / "helpers" / "grade.py"
 
 # U+2192 RIGHTWARDS ARROW, written as an escape so the source stays ASCII.
-ARROW = "→"
+ARROW = "\u2192"
 
 EXPECTED_CMD = [
     "ffprobe", "-v", "error",
